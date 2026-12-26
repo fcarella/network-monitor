@@ -1,0 +1,16 @@
+{
+  "folders": [
+    {
+      "name": "Daemon (C++ / Qt6)",
+      "path": "daemon/netmon-daemon"
+    },
+    {
+      "name": "Web (React / TS)",
+      "path": "web"
+    }
+  ],
+  "settings": {
+    "cmake.sourceDirectory": "${workspaceFolder:Daemon (C++ / Qt6)}",
+    "typescript.tsdk": "web/node_modules/typescript/lib"
+  }
+}
