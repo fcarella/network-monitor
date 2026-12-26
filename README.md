@@ -73,8 +73,8 @@ Open **`http://localhost:5173`** in your browser:
 
 ## Screenshots & Demo
 
-### Demo Video
-- **[Watch Demo Video (`video-small.mp4`)](./video-small.mp4)**
+### Demo
+![Network Monitor Demo](./demo.gif)
 
 ### Display Mode (Ambient Kiosk)
 Full-bleed globe with thicker glowing conduits, pulsing rings, hidden city labels, smart pendulum camera sweep, and the minimalist status pill.
@@ -158,7 +158,7 @@ network-monitor/
 ├── ROADMAP.md                  # Project milestones
 ├── AI_ARCHITECTURE.md          # Architectural & invariant reference
 ├── *.png                       # README screenshots
-└── video-small.mp4             # Demo recording
+└── demo.gif                    # Demo animation
 ```
 
 ---
