@@ -71,6 +71,33 @@ Open **`http://localhost:5173`** in your browser:
 
 ---
 
+## Screenshots & Demo
+
+### Demo Video
+- **[Watch Demo Video (`video-small.mp4`)](./video-small.mp4)**
+
+### Display Mode (Ambient Kiosk)
+Full-bleed globe with thicker glowing conduits, pulsing rings, hidden city labels, smart pendulum camera sweep, and the minimalist status pill.
+
+![Display Mode](./display-mode.png)
+
+### Exploded Tilted 3D Arc Bundles
+Parallel sockets sharing a destination fan out with deterministic lane sorting, stepped altitudes, and height-proportional outward tilt (tallest arc strictly vertical).
+
+![Exploded Tilted 3D Arcs](./exploded.png)
+
+### Socket Inspector Drawer & Click-to-Focus
+Click any arc, city dot/label, or stream row to zoom the camera and inspect live sockets (`PID`, `rawProcess`, full `CMDLINE`, ASN/org, sent/received bytes, live rate, and duration).
+
+![Socket Inspector Drawer](./socket-inspector.png)
+
+### Process Filtering & Thermal Traffic Grading
+Solo-filter by process chip while keeping global traffic-share denominators intact (`<5%` cyan, `5–20%` amber, `>20%` rose/white).
+
+![Process Filter & Thermal Grading](./process-filter.png)
+
+---
+
 ## UI Modes, Controls & Hotkeys
 
 | Key / Control | Action |
@@ -130,7 +157,8 @@ network-monitor/
 ├── scripts/                    # Root roadmap & documentation scripts
 ├── ROADMAP.md                  # Project milestones
 ├── AI_ARCHITECTURE.md          # Architectural & invariant reference
-└── netmon-daemon.png           # Screenshot
+├── *.png                       # README screenshots
+└── video-small.mp4             # Demo recording
 ```
 
 ---
