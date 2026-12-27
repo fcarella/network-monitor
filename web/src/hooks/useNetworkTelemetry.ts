@@ -1,8 +1,8 @@
 /**
  * @file useNetworkTelemetry.ts
  * @brief React hook managing the netmon-daemon WebSocket stream, connection lifecycle decay,
- *        real Netlink `tcp_info` throughput weighting, coordinate trunking, UI filters,
- *        and Analyze Mode inspection/camera-focus state.
+ *        real Netlink `tcp_info` throughput weighting, coordinate trunking, solo/mute filters,
+ *        stream freeze-frame buffering, Top Talkers aggregation, and Analyze Mode inspection state.
  */
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import type {
@@ -16,11 +16,17 @@ import type {
 import {
   TICK_INTERVAL_MS,
   advanceConnectionLifecycle,
+  computeTopTalkers,
   deriveGlobeTelemetry,
   makeCoordKey,
 } from '../utils/telemetryModel';
 
 export { makeCoordKey };
+
+/** Maximum number of recent connection_open events retained in the live stream ring. */
+const MAX_RECENT_EVENTS = 50;
+/** Upper bound on events buffered while the stream dock is paused. */
+const MAX_PAUSED_BUFFER = 200;
 
 /** Configuration options for `useNetworkTelemetry`. */
 interface UseNetworkTelemetryOptions {
@@ -56,7 +62,8 @@ export function useNetworkTelemetry({
     return params.get('mode') === 'display' ? 'display' : 'analyze';
   });
 
-  const [selectedProcess, setSelectedProcess] = useState<string | null>(null);
+  const [selectedProcess, setSelectedProcessState] = useState<string | null>(null);
+  const [mutedProcesses, setMutedProcesses] = useState<Set<string>>(() => new Set());
   const [isTrunked, setIsTrunked] = useState<boolean>(true);
   const [selectedInspection, setSelectedInspection] = useState<InspectionSelection | null>(null);
   const [cameraFocusTarget, setCameraFocusTarget] = useState<CameraFocusTarget | null>(null);
@@ -69,10 +76,19 @@ export function useNetworkTelemetry({
   });
   const [connections, setConnections] = useState<Map<string, TrackedConnection>>(new Map());
   const [recentEvents, setRecentEvents] = useState<ConnectionOpenEvent[]>([]);
+  const [isStreamPaused, setIsStreamPaused] = useState<boolean>(false);
+  const [pausedBufferedCount, setPausedBufferedCount] = useState<number>(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<number | null>(null);
   const focusSeqRef = useRef<number>(1);
+  const isStreamPausedRef = useRef<boolean>(false);
+  const pendingEventsRef = useRef<ConnectionOpenEvent[]>([]);
+  const connectRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    isStreamPausedRef.current = isStreamPaused;
+  }, [isStreamPaused]);
 
   // Keyboard shortcut listener ('D' for Display, 'A' for Analyze, Space to toggle, Esc to close drawer)
   useEffect(() => {
@@ -98,14 +114,26 @@ export function useNetworkTelemetry({
 
   // 1. WebSocket Ingestion
   const connect = useCallback(() => {
-    setStatus('connecting');
+    if (reconnectTimeoutRef.current !== null) {
+      clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
+
+    if (wsRef.current) {
+      // Detach handlers before closing so manual reconnect never spawns a duplicate retry timer.
+      wsRef.current.onclose = null;
+      wsRef.current.onerror = null;
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
     ws.onopen = () => setStatus('connected');
     ws.onclose = () => {
       setStatus('disconnected');
-      reconnectTimeoutRef.current = window.setTimeout(connect, 2000);
+      reconnectTimeoutRef.current = window.setTimeout(() => connectRef.current(), 2000);
     };
     ws.onerror = () => ws.close();
 
@@ -130,7 +158,8 @@ export function useNetworkTelemetry({
             const next = new Map(prev);
             const bytesSent = data.bytesSent ?? 0;
             const bytesReceived = data.bytesReceived ?? 0;
-            const totalBytes = bytesSent + bytesReceived > 0 ? bytesSent + bytesReceived : (data.bytes ?? 0);
+            const totalBytes =
+              bytesSent + bytesReceived > 0 ? bytesSent + bytesReceived : (data.bytes ?? 0);
 
             next.set(data.key, {
               ...data,
@@ -146,8 +175,15 @@ export function useNetworkTelemetry({
             return next;
           });
 
-          // Retain only the 50 newest connection_open events for the Analyze Mode feed.
-          setRecentEvents((prev) => [data, ...prev.slice(0, 49)]);
+          if (isStreamPausedRef.current) {
+            // Keep the globe live while buffering incoming feed rows until resumed.
+            const nextBuf = [data, ...pendingEventsRef.current];
+            pendingEventsRef.current = nextBuf.slice(0, MAX_PAUSED_BUFFER);
+            setPausedBufferedCount((prev) => prev + 1);
+          } else {
+            // Retain only the newest MAX_RECENT_EVENTS connection_open events for the feed.
+            setRecentEvents((prev) => [data, ...prev.slice(0, MAX_RECENT_EVENTS - 1)]);
+          }
         } else if (data.type === 'traffic_update') {
           if (data.samples.length === 0) return;
 
@@ -193,14 +229,27 @@ export function useNetworkTelemetry({
     };
   }, [wsUrl]);
 
+  const reconnectNow = useCallback(() => {
+    setStatus('connecting');
+    connect();
+  }, [connect]);
+
+  useEffect(() => {
+    connectRef.current = reconnectNow;
+  }, [reconnectNow]);
+
   useEffect(() => {
     connect();
     return () => {
-      if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
+      if (reconnectTimeoutRef.current !== null) {
+        clearTimeout(reconnectTimeoutRef.current);
+        reconnectTimeoutRef.current = null;
+      }
       if (wsRef.current) {
         // Clear onclose before closing so unmount never schedules a stale reconnect timer.
         wsRef.current.onclose = null;
         wsRef.current.close();
+        wsRef.current = null;
       }
     };
   }, [connect]);
@@ -214,14 +263,70 @@ export function useNetworkTelemetry({
     return () => clearInterval(timer);
   }, []);
 
-  // 3. Extract unique processes for filter chips
+  // 3. Extract unique processes for filter chips (including currently muted ones)
   const availableProcesses = useMemo(() => {
     const procs = new Set<string>();
     connections.forEach((conn) => {
       if (conn.process) procs.add(conn.process);
     });
+    mutedProcesses.forEach((proc) => procs.add(proc));
     return Array.from(procs).sort();
-  }, [connections]);
+  }, [connections, mutedProcesses]);
+
+  // Soloing a muted process automatically unmutes it for predictable feedback.
+  const setSelectedProcess = useCallback((process: string | null) => {
+    setSelectedProcessState(process);
+    if (process) {
+      setMutedProcesses((prev) => {
+        if (!prev.has(process)) return prev;
+        const next = new Set(prev);
+        next.delete(process);
+        return next;
+      });
+    }
+  }, []);
+
+  // Toggles mute/hide visibility for a process; clears solo if muting the soloed process.
+  const toggleMuteProcess = useCallback((process: string) => {
+    let didMute = false;
+    setMutedProcesses((prev) => {
+      const next = new Set(prev);
+      if (next.has(process)) {
+        next.delete(process);
+        didMute = false;
+      } else {
+        next.add(process);
+        didMute = true;
+      }
+      return next;
+    });
+
+    if (didMute) {
+      setSelectedProcessState((cur) =>
+        cur && cur.toLowerCase() === process.toLowerCase() ? null : cur
+      );
+    }
+  }, []);
+
+  const clearMutedProcesses = useCallback(() => {
+    setMutedProcesses((prev) => (prev.size === 0 ? prev : new Set()));
+  }, []);
+
+  // Freeze-frame toggle for the live connection stream dock.
+  const toggleStreamPaused = useCallback(() => {
+    setIsStreamPaused((wasPaused) => {
+      if (wasPaused) {
+        const flushed = pendingEventsRef.current;
+        pendingEventsRef.current = [];
+        setPausedBufferedCount(0);
+        if (flushed.length > 0) {
+          setRecentEvents((prev) => [...flushed, ...prev].slice(0, MAX_RECENT_EVENTS));
+        }
+        return false;
+      }
+      return true;
+    });
+  }, []);
 
   // 4. Trunking & Arc Calculation driven by real Netlink throughput and cumulative bytes
   const { arcs, points, liveSocketCount, totalBytesPerSec } = useMemo(
@@ -229,14 +334,18 @@ export function useNetworkTelemetry({
       deriveGlobeTelemetry({
         connections,
         selectedProcess,
+        mutedProcesses,
         isTrunked,
         hostLat: hostLocation.lat,
         hostLng: hostLocation.lng,
       }),
-    [connections, selectedProcess, isTrunked, hostLocation.lat, hostLocation.lng]
+    [connections, selectedProcess, mutedProcesses, isTrunked, hostLocation.lat, hostLocation.lng]
   );
 
-  // 5. Live sockets matching the currently inspected city/arc selection
+  // 5. Ranked Top 5 Processes and Top 5 ASNs for the Summary drawer tab
+  const topTalkers = useMemo(() => computeTopTalkers(connections, 5), [connections]);
+
+  // 6. Live sockets matching the currently inspected city/arc selection
   const inspectedConnections = useMemo(() => {
     if (!selectedInspection) return [];
 
@@ -295,14 +404,23 @@ export function useNetworkTelemetry({
     toggleMode: () => setMode((m) => (m === 'analyze' ? 'display' : 'analyze')),
     selectedProcess,
     setSelectedProcess,
+    mutedProcesses,
+    toggleMuteProcess,
+    clearMutedProcesses,
     availableProcesses,
     isTrunked,
     setIsTrunked,
     status,
+    reconnectNow,
     activeCount: liveSocketCount,
     conduitCount: arcs.length,
     totalBytesPerSec,
     recentEvents,
+    isStreamPaused,
+    pausedBufferedCount,
+    toggleStreamPaused,
+    connections,
+    topTalkers,
     arcs,
     points,
     hostLocation,

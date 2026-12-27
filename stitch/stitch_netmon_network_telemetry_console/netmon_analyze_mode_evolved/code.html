@@ -1,0 +1,960 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NETMON — Analyze Mode (Evolved)</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'surface': '#030712',
+        'on-surface': '#F1F5F9',
+        'on-surface-variant': '#94A3B8',
+        'surface-container-low': '#050b18',
+        'surface-container': '#0a0f1c',
+        'surface-container-high': '#0f172a',
+        'surface-container-highest': '#162033',
+        'primary': '#38bdf8',
+        'on-primary': '#001E2C',
+        'primary-container': '#00354A',
+        'on-primary-container': '#C4E7FF',
+        'secondary': '#a855f7',
+        'on-secondary': '#270047',
+        'secondary-container': '#490080',
+        'on-secondary-container': '#F0DBFF',
+        'amber': '#fbbf24',
+        'on-amber': '#261A00',
+        'amber-container': '#402D00',
+        'on-amber-container': '#FFDF9F',
+        'rose': '#f43f5e',
+        'on-rose': '#40000D',
+        'rose-container': '#40000D',
+        'on-rose-container': '#FFB2B7',
+        'success': '#10b981',
+        'on-success': '#002113',
+        'success-container': '#003824',
+        'on-success-container': '#6FFBBE',
+        'warning': '#f59e0b',
+        'on-warning': '#2A1700',
+        'error': '#ef4444',
+        'on-error': '#410004',
+        'outline': '#1E293B',
+        'outline-variant': '#162338',
+        'white': '#ffffff',
+      },
+      borderRadius: {
+        'xs': '2px',
+        'sm': '4px',
+        'DEFAULT': '6px',
+        'md': '8px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '16px',
+        'gutter-xl': '24px',
+      },
+      fontFamily: {
+        'headline': ['"Space Grotesk"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.02em', fontWeight: '600' }],
+        'headline-md': ['16px', { lineHeight: '22px', letterSpacing: '-0.01em', fontWeight: '600' }],
+        'headline-sm': ['13px', { lineHeight: '18px', letterSpacing: '0.04em', fontWeight: '600' }],
+        'body-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.02em', fontWeight: '500' }],
+        'label-sm': ['12px', { lineHeight: '14px', letterSpacing: '0.06em', fontWeight: '600' }],
+        'label-xs': ['12px', { lineHeight: '12px', letterSpacing: '0.08em', fontWeight: '600' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+        'mono-xs': ['12px', { lineHeight: '14px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'panel-toggle': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'panel-toggle': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'panel-toggle': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+    .globe-atmosphere {
+      background: radial-gradient(circle at 48% 50%, rgba(56, 189, 248, 0.08) 0%, rgba(5, 11, 24, 0.2) 52%, rgba(3, 7, 18, 0) 72%);
+    }
+    .host-glow {
+      filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.9));
+    }
+    .rose-glow {
+      filter: drop-shadow(0 0 8px rgba(244, 63, 94, 0.75));
+    }
+    .amber-glow {
+      filter: drop-shadow(0 0 6px rgba(251, 191, 36, 0.65));
+    }
+    .cyan-glow {
+      filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.6));
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 4px;
+      height: 4px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: #050b18;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: rgba(56, 189, 248, 0.25);
+      border-radius: 9999px;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary-container selection:text-on-primary-container">
+
+  <!-- Root 3-Region Non-overlapping Console Shell (1440x900) -->
+  <div class="min-h-[1024px] flex flex-col bg-surface" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- REGION 1: Top Header & Evolved Filter Strip -->
+    <header class="w-full bg-surface-container border-b border-primary/20 shrink-0 z-20">
+      <!-- Primary Telemetry Row -->
+      <div class="flex items-center justify-between gap-gutter-lg px-gutter-lg py-gutter-sm border-b border-primary/15">
+        <!-- Left: Brand & Host Station Metadata -->
+        <div class="flex items-center gap-gutter-md min-w-0">
+          <div class="flex items-center gap-gutter-sm shrink-0">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" class="text-primary host-glow">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5" stroke-opacity="0.45"></circle>
+              <ellipse cx="12" cy="12" rx="4.5" ry="9" stroke="currentColor" stroke-width="1.2" stroke-opacity="0.6"></ellipse>
+              <line x1="3" y1="12" x2="21" y2="12" stroke="currentColor" stroke-width="1.2" stroke-opacity="0.5"></line>
+              <circle cx="12" cy="12" r="2.2" fill="currentColor"></circle>
+            </svg>
+            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-on-surface tracking-wider">NETMON</span>
+          </div>
+
+          <div class="h-4 w-px bg-primary/20 shrink-0" aria-hidden="true"></div>
+
+          <div class="flex items-center gap-gutter-xs min-w-0">
+            <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase shrink-0">HOST:</span>
+            <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums truncate">Ottawa, CA · 203.0.113.42 (45.42°, -75.70°)</span>
+          </div>
+        </div>
+
+        <!-- Right: Status Pill, Inline KPIs, Mode Controls -->
+        <div class="flex items-center gap-gutter-sm shrink-0">
+          <div data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full bg-success-container text-on-success-container border border-success/30">
+            <span class="w-2 h-2 rounded-full bg-success" aria-hidden="true"></span>
+            <span data-design-text-token="label-xs" class="font-label text-label-xs uppercase">CONNECTED</span>
+          </div>
+
+          <div class="flex items-center gap-gutter-xs">
+            <div class="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-low border border-primary/15">
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">24 SOCKETS</span>
+            </div>
+            <div class="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-low border border-primary/15">
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">9 TRUNKS</span>
+            </div>
+            <div class="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-low border border-primary/15">
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary tabular-nums">4.82 MB/s RATE</span>
+            </div>
+          </div>
+
+          <div class="inline-flex items-center rounded-sm bg-surface-container-low border border-primary/20 p-0.5" role="group" aria-label="Arc bundling mode">
+            <button type="button" data-arc-mode="TRUNKED" aria-pressed="true" class="arc-mode-btn px-gutter-sm py-gutter-xs rounded-xs bg-primary-container text-on-primary-container font-label transition-colors duration-state-change">
+              <span data-design-text-token="label-xs" class="font-label text-label-xs uppercase">TRUNKED</span>
+            </button>
+            <button type="button" data-arc-mode="EXPLODED" aria-pressed="false" class="arc-mode-btn px-gutter-sm py-gutter-xs rounded-xs text-on-surface-variant hover:text-on-surface font-label transition-colors duration-state-change">
+              <span data-design-text-token="label-xs" class="font-label text-label-xs uppercase">EXPLODED</span>
+            </button>
+          </div>
+
+          <a href="../netmon-display/NetmonDisplay.html" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-high text-primary border border-primary/20 hover:bg-surface-container-highest transition-colors duration-state-change">
+            <span data-design-text-token="mono-xs" class="font-mono text-mono-xs uppercase">[D] DISPLAY</span>
+          </a>
+        </div>
+      </div>
+
+      <!-- Secondary Filter & Thermal Legend Strip (with Solo + Mute/Hide) -->
+      <div class="flex items-center justify-between gap-gutter-lg px-gutter-lg py-gutter-xs bg-surface-container-low">
+        <div class="flex items-center gap-gutter-sm">
+          <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">PROCESS:</span>
+          <div class="flex items-center gap-gutter-xs" role="group" aria-label="Solo or mute Linux processes">
+            <!-- ALL Chip -->
+            <button data-process="ALL" aria-pressed="false" type="button" class="solo-chip inline-flex items-center px-gutter-sm py-0.5 rounded-sm bg-surface-container-high text-on-surface-variant border border-primary/15 hover:text-on-surface hover:border-primary/35 font-mono transition-colors duration-state-change">
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs">ALL</span>
+            </button>
+
+            <!-- firefox (Muted/Hidden state by default) -->
+            <div class="process-pill inline-flex items-center rounded-sm bg-surface-container border border-outline text-on-surface-variant/75" data-process="firefox" data-muted="true">
+              <button type="button" class="solo-btn px-gutter-sm py-0.5 font-mono text-mono-xs line-through hover:text-on-surface" title="Solo firefox">
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs">firefox</span>
+              </button>
+              <button type="button" class="mute-btn pr-1.5 pl-0.5 py-0.5 text-on-surface-variant hover:text-on-surface leading-none" aria-label="Show firefox" aria-pressed="true" title="Unmute firefox">
+                <span class="material-symbols-outlined text-[13px]" aria-hidden="true">visibility_off</span>
+              </button>
+            </div>
+
+            <!-- stremio (Active Soloed) -->
+            <div class="process-pill inline-flex items-center rounded-sm bg-primary-container text-on-primary-container border border-primary/40" data-process="stremio" data-muted="false">
+              <button type="button" class="solo-btn px-gutter-sm py-0.5 font-mono text-mono-xs" title="Solo stremio">
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs">stremio</span>
+              </button>
+              <button type="button" class="mute-btn pr-1.5 pl-0.5 py-0.5 text-on-primary-container/80 hover:text-white leading-none" aria-label="Hide stremio" aria-pressed="false" title="Mute stremio">
+                <span class="material-symbols-outlined text-[13px]" aria-hidden="true">visibility</span>
+              </button>
+            </div>
+
+            <!-- vite -->
+            <div class="process-pill inline-flex items-center rounded-sm bg-surface-container-high text-on-surface-variant border border-primary/15 hover:border-primary/35" data-process="vite" data-muted="false">
+              <button type="button" class="solo-btn px-gutter-sm py-0.5 font-mono text-mono-xs hover:text-on-surface" title="Solo vite">
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs">vite</span>
+              </button>
+              <button type="button" class="mute-btn pr-1.5 pl-0.5 py-0.5 text-on-surface-variant hover:text-on-surface leading-none" aria-label="Hide vite" aria-pressed="false" title="Mute vite">
+                <span class="material-symbols-outlined text-[13px]" aria-hidden="true">visibility</span>
+              </button>
+            </div>
+
+            <!-- curl -->
+            <div class="process-pill inline-flex items-center rounded-sm bg-surface-container-high text-on-surface-variant border border-primary/15 hover:border-primary/35" data-process="curl" data-muted="false">
+              <button type="button" class="solo-btn px-gutter-sm py-0.5 font-mono text-mono-xs hover:text-on-surface" title="Solo curl">
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs">curl</span>
+              </button>
+              <button type="button" class="mute-btn pr-1.5 pl-0.5 py-0.5 text-on-surface-variant hover:text-on-surface leading-none" aria-label="Hide curl" aria-pressed="false" title="Mute curl">
+                <span class="material-symbols-outlined text-[13px]" aria-hidden="true">visibility</span>
+              </button>
+            </div>
+
+            <!-- code -->
+            <div class="process-pill inline-flex items-center rounded-sm bg-surface-container-high text-on-surface-variant border border-primary/15 hover:border-primary/35" data-process="code" data-muted="false">
+              <button type="button" class="solo-btn px-gutter-sm py-0.5 font-mono text-mono-xs hover:text-on-surface" title="Solo code">
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs">code</span>
+              </button>
+              <button type="button" class="mute-btn pr-1.5 pl-0.5 py-0.5 text-on-surface-variant hover:text-on-surface leading-none" aria-label="Hide code" aria-pressed="false" title="Mute code">
+                <span class="material-symbols-outlined text-[13px]" aria-hidden="true">visibility</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Compact Thermal Traffic Legend -->
+        <div class="flex items-center gap-gutter-md shrink-0">
+          <div class="flex items-center gap-gutter-xs">
+            <span class="w-2 h-2 rounded-full bg-primary" aria-hidden="true"></span>
+            <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">&lt;5%</span>
+          </div>
+          <div class="flex items-center gap-gutter-xs">
+            <span class="w-2 h-2 rounded-full bg-amber" aria-hidden="true"></span>
+            <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">5–20%</span>
+          </div>
+          <div class="flex items-center gap-gutter-xs">
+            <span class="w-2 h-2 rounded-full bg-rose" aria-hidden="true"></span>
+            <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">&gt;20%</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- REGION 2: Middle Workspace Row (3D Globe Viewport + Right-side Tabbed Drawer) -->
+    <main class="flex-1 flex min-h-0 bg-surface">
+
+      <!-- Left/Center Hero: Unoccluded 3D WebGL Globe Viewport -->
+      <section aria-label="3D Outbound Telemetry Globe" class="relative flex-1 flex items-center justify-center overflow-hidden globe-atmosphere">
+        <div class="absolute top-3 left-4 pointer-events-none flex items-center gap-gutter-sm">
+          <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">WEBGL2 · 60 FPS · EBPF/NETLINK</span>
+        </div>
+        <div class="absolute bottom-3 left-4 pointer-events-none flex items-center gap-gutter-md">
+          <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">VIEW: 42.1°N, 28.4°W · ZOOM 1.18×</span>
+        </div>
+
+        <!-- Stylized 3D Obsidian Globe SVG -->
+        <svg viewBox="0 0 880 560" class="w-full max-w-[860px] h-auto select-none" role="img" aria-label="3D Globe showing outbound network arcs from Ottawa to Frankfurt, Ashburn, London, and Tokyo">
+          <defs>
+            <radialGradient id="oceanSphere" cx="46%" cy="42%" r="54%">
+              <stop offset="0%" stop-color="#0b162d"></stop>
+              <stop offset="55%" stop-color="#050b18"></stop>
+              <stop offset="100%" stop-color="#030712"></stop>
+            </radialGradient>
+            <radialGradient id="rimGlow" cx="50%" cy="50%" r="50%">
+              <stop offset="84%" stop-color="#38bdf8" stop-opacity="0"></stop>
+              <stop offset="96%" stop-color="#38bdf8" stop-opacity="0.16"></stop>
+              <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.35"></stop>
+            </radialGradient>
+            <linearGradient id="arcFrankfurt" x1="28%" y1="38%" x2="62%" y2="34%">
+              <stop offset="0%" stop-color="#38bdf8"></stop>
+              <stop offset="45%" stop-color="#f43f5e"></stop>
+              <stop offset="100%" stop-color="#ffffff"></stop>
+            </linearGradient>
+            <linearGradient id="arcAshburn" x1="28%" y1="38%" x2="31%" y2="48%">
+              <stop offset="0%" stop-color="#38bdf8"></stop>
+              <stop offset="100%" stop-color="#fbbf24"></stop>
+            </linearGradient>
+            <linearGradient id="arcLondon" x1="28%" y1="38%" x2="54%" y2="31%">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.7"></stop>
+              <stop offset="100%" stop-color="#38bdf8"></stop>
+            </linearGradient>
+            <linearGradient id="arcTokyo" x1="28%" y1="38%" x2="82%" y2="43%">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.5"></stop>
+              <stop offset="100%" stop-color="#38bdf8"></stop>
+            </linearGradient>
+            <clipPath id="globeClip">
+              <circle cx="440" cy="280" r="248"></circle>
+            </clipPath>
+          </defs>
+
+          <circle cx="440" cy="280" r="256" fill="none" stroke="#38bdf8" stroke-opacity="0.14" stroke-width="1"></circle>
+          <circle cx="440" cy="280" r="248" fill="url(#oceanSphere)" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="1.5"></circle>
+
+          <g clip-path="url(#globeClip)">
+            <g stroke="#38bdf8" stroke-opacity="0.08" stroke-width="0.75" fill="none">
+              <ellipse cx="440" cy="280" rx="248" ry="62"></ellipse>
+              <ellipse cx="440" cy="280" rx="248" ry="132"></ellipse>
+              <ellipse cx="440" cy="280" rx="248" ry="198"></ellipse>
+              <ellipse cx="440" cy="280" rx="68" ry="248"></ellipse>
+              <ellipse cx="440" cy="280" rx="146" ry="248"></ellipse>
+              <ellipse cx="440" cy="280" rx="208" ry="248"></ellipse>
+              <line x1="192" y1="280" x2="688" y2="280"></line>
+              <line x1="440" y1="32" x2="440" y2="528"></line>
+            </g>
+
+            <g fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.25" stroke-width="1" stroke-linejoin="round">
+              <path d="M 205 145 L 245 125 L 315 118 L 352 142 L 336 168 L 358 182 L 342 206 L 318 214 L 304 238 L 284 268 L 266 286 L 248 265 L 222 252 L 204 222 L 195 180 Z"></path>
+              <path d="M 358 76 L 408 68 L 424 94 L 395 124 L 364 114 Z"></path>
+              <path d="M 288 302 L 334 308 L 368 342 L 354 398 L 326 446 L 302 468 L 292 426 L 278 368 Z"></path>
+              <path d="M 462 184 L 478 172 L 484 196 L 466 202 Z"></path>
+              <path d="M 488 142 L 534 128 L 568 144 L 584 176 L 562 208 L 534 224 L 502 222 L 482 204 L 492 178 Z"></path>
+              <path d="M 476 238 L 538 236 L 578 268 L 588 312 L 562 368 L 538 418 L 508 414 L 494 358 L 466 312 L 462 268 Z"></path>
+              <path d="M 568 144 L 635 132 L 685 154 L 698 198 L 682 246 L 642 274 L 602 266 L 578 238 L 562 208 Z"></path>
+              <path d="M 656 226 L 672 214 L 678 234 L 664 248 Z"></path>
+            </g>
+
+            <circle cx="440" cy="280" r="248" fill="url(#rimGlow)" pointer-events="none"></circle>
+          </g>
+
+          <!-- 3D Network Arcs -->
+          <path d="M 314 198 Q 492 84 666 232" fill="none" stroke="url(#arcTokyo)" stroke-width="1.5" stroke-dasharray="4 3" class="cyan-glow"></path>
+          <path d="M 314 198 Q 402 128 476 190" fill="none" stroke="url(#arcLondon)" stroke-width="2" class="cyan-glow"></path>
+          <path d="M 314 198 Q 302 222 308 236" fill="none" stroke="url(#arcAshburn)" stroke-width="2.5" class="amber-glow"></path>
+          <path d="M 314 198 Q 422 104 526 198" fill="none" stroke="url(#arcFrankfurt)" stroke-width="3.5" class="rose-glow"></path>
+          <path d="M 314 198 Q 422 114 526 198" fill="none" stroke="#f43f5e" stroke-opacity="0.35" stroke-width="7"></path>
+
+          <!-- Destination Nodes -->
+          <g transform="translate(526, 198)">
+            <circle r="19" fill="none" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.2" stroke-dasharray="3 2"></circle>
+            <circle r="11" fill="none" stroke="#f43f5e" stroke-opacity="0.7" stroke-width="1.4"></circle>
+            <circle r="4.5" fill="#ffffff" stroke="#f43f5e" stroke-width="2" class="rose-glow"></circle>
+            <text x="14" y="-8" fill="#F1F5F9" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">Frankfurt (×6)</text>
+          </g>
+
+          <g transform="translate(308, 236)">
+            <circle r="14" fill="none" stroke="#fbbf24" stroke-opacity="0.3" stroke-width="1"></circle>
+            <circle r="8" fill="none" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"></circle>
+            <circle r="3.5" fill="#fbbf24" class="amber-glow"></circle>
+            <text x="-82" y="18" fill="#fbbf24" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500">Ashburn (×4)</text>
+          </g>
+
+          <g transform="translate(476, 190)">
+            <circle r="11" fill="none" stroke="#38bdf8" stroke-opacity="0.3" stroke-width="1"></circle>
+            <circle r="3" fill="#38bdf8" class="cyan-glow"></circle>
+            <text x="-74" y="-12" fill="#38bdf8" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500">London (×2)</text>
+          </g>
+
+          <g transform="translate(666, 232)">
+            <circle r="10" fill="none" stroke="#38bdf8" stroke-opacity="0.3" stroke-width="1"></circle>
+            <circle r="3" fill="#38bdf8" class="cyan-glow"></circle>
+            <text x="-46" y="-10" fill="#38bdf8" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500">Tokyo</text>
+          </g>
+
+          <!-- Host Pin: Ottawa -->
+          <g transform="translate(314, 198)">
+            <circle r="16" fill="none" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="1"></circle>
+            <circle r="9" fill="none" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1.2"></circle>
+            <circle r="4.5" fill="#38bdf8" stroke="#ffffff" stroke-width="1.5" class="host-glow"></circle>
+            <rect x="-108" y="-11" width="96" height="20" rx="3" fill="#0a0f1c" fill-opacity="0.92" stroke="#38bdf8" stroke-opacity="0.45"></rect>
+            <text x="-101" y="3" fill="#38bdf8" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">HOST · Ottawa</text>
+          </g>
+        </svg>
+
+        <!-- Floating Dark Glass Hover Tooltip with High-Risk Port Ring Indicator -->
+        <div data-component-id="card-interactive" data-component-type="card" data-component-variant="interactive" class="absolute top-[14%] left-[55%] w-72 rounded bg-surface-container/90 backdrop-blur-md border border-primary/35 p-gutter-md flex flex-col gap-gutter-xs pointer-events-none">
+          <div class="flex items-center justify-between gap-gutter-sm">
+            <span data-design-text-token="headline-sm" class="font-headline text-headline-sm text-on-surface">Frankfurt, DE</span>
+            <span class="inline-flex items-center gap-gutter-xs">
+              <span data-design-text-token="mono-xs" class="px-1.5 py-0.5 rounded-xs bg-amber-container text-on-amber-container border border-amber/40 font-mono text-mono-xs">:6881 [P2P]</span>
+              <span class="w-2.5 h-2.5 rounded-full bg-rose ring-2 ring-amber/70" aria-hidden="true"></span>
+            </span>
+          </div>
+          <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary">[TRUNK ×6] stremio, firefox</span>
+          <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber">AS13335 Cloudflare, Inc. +1</span>
+          <div class="pt-gutter-xs border-t border-primary/15">
+            <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">142.4 MB · 3.12 MB/s (64.7%)</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right-side Tabbed Drawer (~380px wide: INSPECTOR | SUMMARY) -->
+      <aside aria-label="Destination Inspector and Top Talkers Summary" class="w-[380px] shrink-0 bg-surface-container border-l border-primary/20 flex flex-col min-h-0">
+
+        <!-- Drawer Tab Bar -->
+        <div class="grid grid-cols-2 border-b border-primary/20 bg-surface-container-low shrink-0" role="tablist" aria-label="Drawer view">
+          <button id="tabInspector" type="button" role="tab" aria-selected="true" aria-controls="panelInspector" class="drawer-tab py-gutter-sm text-center border-b-2 border-primary bg-surface-container text-primary font-label transition-colors duration-state-change">
+            <span data-design-text-token="label-xs" class="font-label text-label-xs uppercase tracking-wider">INSPECTOR</span>
+          </button>
+          <button id="tabSummary" type="button" role="tab" aria-selected="false" aria-controls="panelSummary" class="drawer-tab py-gutter-sm text-center border-b-2 border-transparent text-on-surface-variant hover:text-on-surface font-label transition-colors duration-state-change">
+            <span data-design-text-token="label-xs" class="font-label text-label-xs uppercase tracking-wider">SUMMARY</span>
+          </button>
+        </div>
+
+        <!-- TAB PANEL 1: DESTINATION INSPECTOR -->
+        <div id="panelInspector" role="tabpanel" aria-labelledby="tabInspector" class="flex-1 flex flex-col min-h-0">
+          <!-- Inspector Header -->
+          <div class="p-gutter-md border-b border-primary/20 flex flex-col gap-gutter-sm shrink-0">
+            <div class="flex items-start justify-between gap-gutter-sm">
+              <div class="flex flex-col gap-0.5">
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-primary uppercase">DESTINATION INSPECTOR</span>
+                <h1 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-on-surface">Frankfurt, DE</h1>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-secondary tabular-nums">50.1109°, 8.6821°</span>
+              </div>
+              <div class="flex items-center gap-gutter-xs shrink-0">
+                <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-high text-primary border border-primary/20 hover:bg-surface-container-highest transition-colors duration-state-change">
+                  <span data-design-text-token="label-xs" class="font-label text-label-xs uppercase">FOCUS</span>
+                </button>
+                <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-high text-on-surface-variant border border-primary/20 hover:text-on-surface hover:bg-surface-container-highest transition-colors duration-state-change">
+                  <span data-design-text-token="label-xs" class="font-label text-label-xs uppercase">HOST</span>
+                </button>
+                <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Close inspector (Esc)" class="inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface-container-high text-on-surface-variant border border-primary/20 hover:text-on-surface hover:border-primary/40 transition-colors duration-state-change">
+                  <span class="material-symbols-outlined text-[15px]" aria-hidden="true">close</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- 3-Column Summary Metric Strip -->
+            <div class="grid grid-cols-3 gap-gutter-xs">
+              <div class="rounded-sm bg-surface-container-low border border-primary/15 px-gutter-sm py-gutter-xs flex flex-col">
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">ACTIVE</span>
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-success tabular-nums">6</span>
+              </div>
+              <div class="rounded-sm bg-surface-container-low border border-primary/15 px-gutter-sm py-gutter-xs flex flex-col">
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">TOTAL</span>
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">142.4 MB</span>
+              </div>
+              <div class="rounded-sm bg-surface-container-low border border-primary/15 px-gutter-sm py-gutter-xs flex flex-col">
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">RATE</span>
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-rose tabular-nums">3.12 MB/s</span>
+              </div>
+            </div>
+
+            <!-- Subtle Info Banner -->
+            <div data-component-id="card-action" data-component-type="card" data-component-variant="action" class="flex items-center justify-between gap-gutter-sm rounded-sm bg-primary-container/40 border border-primary/25 px-gutter-sm py-gutter-xs">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-primary-container">Showing 1 targeted socket (6 total at city)</span>
+              <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="shrink-0 px-gutter-sm py-0.5 rounded-xs bg-primary text-on-primary hover:bg-on-primary-container transition-colors duration-state-change">
+                <span data-design-text-token="label-xs" class="font-label text-label-xs uppercase">SHOW ALL (6)</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Scrollable Socket Detail Cards -->
+          <div class="flex-1 overflow-y-auto custom-scrollbar p-gutter-md flex flex-col gap-gutter-md">
+            <!-- Card 1: Active ESTABLISHED with Atypical Port Badge -->
+            <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="rounded bg-surface-container-high border border-primary/25 p-gutter-md flex flex-col gap-gutter-sm">
+              <header class="flex items-center justify-between gap-gutter-sm">
+                <h2 data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface">stremio (via node)</h2>
+                <span data-design-text-token="label-xs" class="px-gutter-sm py-0.5 rounded-xs bg-success-container text-on-success-container border border-success/30 font-label text-label-xs uppercase">ESTABLISHED</span>
+              </header>
+
+              <div class="grid grid-cols-[76px_1fr] gap-y-gutter-xs gap-x-gutter-sm items-baseline">
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">ENDPOINT</span>
+                <div class="flex flex-wrap items-center gap-gutter-xs">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">192.168.1.24:51842 → 104.21.48.12:6881</span>
+                  <span data-design-text-token="mono-xs" class="px-1.5 py-0.5 rounded-xs bg-amber-container text-on-amber-container border border-amber/40 font-mono text-mono-xs">:6881 [P2P]</span>
+                </div>
+
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">PID</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">18432</span>
+
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">ASN / ORG</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber">AS13335 Cloudflare, Inc.</span>
+
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">TRAFFIC</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">↑ 12.4 MB · ↓ 130.0 MB · 3.12 MB/s</span>
+
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">DURATION</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">4m 18s</span>
+              </div>
+
+              <div class="flex flex-col gap-gutter-xs pt-gutter-xs border-t border-primary/10">
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">CMDLINE</span>
+                <div class="rounded-sm bg-surface-container-low border border-primary/15 px-gutter-sm py-gutter-xs">
+                  <p data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant break-all">/usr/bin/node /app/libexec/stremio/server.js</p>
+                </div>
+              </div>
+            </article>
+
+            <!-- Card 2: Muted CLOSING State -->
+            <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="rounded bg-surface-container-high/60 border border-outline p-gutter-md flex flex-col gap-gutter-sm opacity-80">
+              <header class="flex items-center justify-between gap-gutter-sm">
+                <h2 data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface">firefox (via SocketProcess)</h2>
+                <span data-design-text-token="label-xs" class="px-gutter-sm py-0.5 rounded-xs bg-rose-container text-on-rose-container border border-rose/30 font-label text-label-xs uppercase">CLOSING</span>
+              </header>
+
+              <div class="grid grid-cols-[76px_1fr] gap-y-gutter-xs gap-x-gutter-sm items-baseline">
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">ENDPOINT</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums break-all">[2001:db8::1]:54108 → [2606:4700:4700::1111]:443</span>
+
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">PID</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">9410</span>
+
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">ASN / ORG</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber">AS13335 Cloudflare, Inc.</span>
+
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">TRAFFIC</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">↑ 0.8 MB · ↓ 4.2 MB · 0.00 MB/s</span>
+
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">DURATION</span>
+                <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">1m 04s</span>
+              </div>
+
+              <div class="flex flex-col gap-gutter-xs pt-gutter-xs border-t border-outline">
+                <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">CMDLINE</span>
+                <div class="rounded-sm bg-surface-container-low border border-outline px-gutter-sm py-gutter-xs">
+                  <p data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant break-all">/usr/lib/firefox/firefox -contentproc -parentBuildID 20261220</p>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- TAB PANEL 2: TOP TALKERS & TOP ASNs SUMMARY WIDGET -->
+        <div id="panelSummary" role="tabpanel" aria-labelledby="tabSummary" hidden class="flex-1 overflow-y-auto custom-scrollbar p-gutter-md flex flex-col gap-gutter-lg">
+          <!-- Top 5 Processes by Throughput -->
+          <section class="rounded bg-surface-container-high border border-primary/20 p-gutter-md flex flex-col gap-gutter-sm">
+            <header class="flex items-center justify-between">
+              <h2 data-design-text-token="label-xs" class="font-label text-label-xs text-primary uppercase">TOP 5 PROCESSES · THROUGHPUT</h2>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">4.82 MB/s</span>
+            </header>
+            <div class="flex flex-col gap-gutter-sm">
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface">stremio</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-rose tabular-nums">3.12 MB/s (64.7%)</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-rose w-[65%]"></div>
+                </div>
+              </div>
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface">firefox</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber tabular-nums">0.84 MB/s (17.4%)</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-amber w-[18%]"></div>
+                </div>
+              </div>
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface">vite</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber tabular-nums">0.48 MB/s (10.0%)</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-amber w-[10%]"></div>
+                </div>
+              </div>
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface">code</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary tabular-nums">0.24 MB/s (5.0%)</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-primary w-[5%]"></div>
+                </div>
+              </div>
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface">curl</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary tabular-nums">0.14 MB/s (2.9%)</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-primary w-[3%]"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Top 5 ASNs by Share -->
+          <section class="rounded bg-surface-container-high border border-primary/20 p-gutter-md flex flex-col gap-gutter-sm">
+            <header class="flex items-center justify-between">
+              <h2 data-design-text-token="label-xs" class="font-label text-label-xs text-primary uppercase">TOP 5 ASNs · TRAFFIC SHARE</h2>
+              <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">220.1 MB</span>
+            </header>
+            <div class="flex flex-col gap-gutter-sm">
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between gap-2">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface truncate">AS13335 Cloudflare, Inc.</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-rose tabular-nums shrink-0">64.7%</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-rose w-[65%]"></div>
+                </div>
+              </div>
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between gap-2">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface truncate">AS36459 GitHub, Inc.</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber tabular-nums shrink-0">14.2%</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-amber w-[14%]"></div>
+                </div>
+              </div>
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between gap-2">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface truncate">AS16509 Amazon.com, Inc.</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber tabular-nums shrink-0">11.8%</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-amber w-[12%]"></div>
+                </div>
+              </div>
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between gap-2">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface truncate">AS54113 Fastly, Inc.</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber tabular-nums shrink-0">5.6%</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-amber w-[6%]"></div>
+                </div>
+              </div>
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between gap-2">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface truncate">AS15169 Google LLC</span>
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary tabular-nums shrink-0">3.7%</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-surface-container-low overflow-hidden">
+                  <div class="h-full rounded-full bg-primary w-[4%]"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </aside>
+    </main>
+
+    <!-- REGION 3: Bottom Collapsible Stream Dock (~200px tall, with Freeze-Frame & Port Highlights) -->
+    <section aria-label="Live Connection Stream" class="w-full bg-surface-container border-t border-primary/20 shrink-0 flex flex-col">
+      <!-- Dock Toolbar -->
+      <div class="flex items-center justify-between gap-gutter-md px-gutter-lg py-gutter-xs border-b border-primary/15 bg-surface-container-low">
+        <div class="flex items-center gap-gutter-sm">
+          <span data-design-text-token="headline-sm" class="font-headline text-headline-sm text-on-surface uppercase">LIVE CONNECTION STREAM</span>
+          <span data-design-text-token="mono-xs" class="px-gutter-sm py-0.5 rounded-full bg-surface-container-high border border-primary/20 font-mono text-mono-xs text-primary tabular-nums">50</span>
+          <span id="activeFilterBadge" data-component-id="chip-input" data-component-type="chip" data-component-variant="input" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-0.5 rounded-sm bg-primary-container text-on-primary-container border border-primary/30">
+            <span id="activeFilterLabel" data-design-text-token="mono-xs" class="font-mono text-mono-xs">FILTER: stremio</span>
+            <button id="clearFilterBtn" type="button" aria-label="Clear process filter" class="text-on-primary-container hover:text-white leading-none">
+              <span class="material-symbols-outlined text-[13px]" aria-hidden="true">close</span>
+            </button>
+          </span>
+        </div>
+
+        <div class="flex items-center gap-gutter-sm">
+          <!-- Buffered Badge (visible when PAUSED) -->
+          <span id="pausedBufferedBadge" data-design-text-token="mono-xs" class="inline-flex items-center gap-1 px-gutter-sm py-0.5 rounded-sm bg-amber-container text-on-amber-container border border-amber/40 font-mono text-mono-xs tabular-nums">
+            <span class="w-1.5 h-1.5 rounded-full bg-amber" aria-hidden="true"></span>
+            PAUSED · +12 buffered
+          </span>
+
+          <!-- Freeze-Frame PAUSE / LIVE Toggle -->
+          <button id="streamFreezeBtn" type="button" aria-pressed="true" class="inline-flex items-center gap-1 px-gutter-sm py-1 rounded-sm bg-amber-container/70 text-on-amber-container border border-amber/40 hover:bg-amber-container transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[14px]" aria-hidden="true">play_arrow</span>
+            <span id="streamFreezeLabel" data-design-text-token="mono-xs" class="font-mono text-mono-xs uppercase">LIVE</span>
+          </button>
+
+          <!-- Search Input -->
+          <div class="relative flex items-center">
+            <span class="material-symbols-outlined text-[15px] text-on-surface-variant absolute left-2 pointer-events-none" aria-hidden="true">search</span>
+            <input id="streamSearchInput" type="text" placeholder="Search ASN / org / IP / city..." class="w-60 pl-7 pr-7 py-1 rounded-sm bg-surface-container border border-primary/20 text-on-surface placeholder:text-on-surface-variant font-mono text-mono-xs focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary">
+            <button id="clearSearchBtn" type="button" aria-label="Clear search" class="absolute right-2 text-on-surface-variant hover:text-on-surface leading-none">
+              <span class="material-symbols-outlined text-[14px]" aria-hidden="true">close</span>
+            </button>
+          </div>
+
+          <!-- Collapse Button -->
+          <button id="collapseDockBtn" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" aria-expanded="true" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-sm py-1 rounded-sm bg-surface-container-high text-on-surface border border-primary/20 hover:bg-surface-container-highest hover:border-primary/40 transition-colors duration-state-change">
+            <span data-design-text-token="mono-xs" class="font-mono text-mono-xs uppercase">▾ COLLAPSE [L]</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Compact Tabular Event Feed -->
+      <div id="streamTableWrap" class="w-full overflow-x-auto max-h-[164px] overflow-y-auto custom-scrollbar">
+        <div data-component-id="table-selectable" data-component-type="table" data-component-variant="selectable">
+          <table class="w-full text-left border-collapse">
+            <thead class="sticky top-0 bg-surface-container-low border-b border-primary/15 z-10">
+              <tr>
+                <th scope="col" class="px-gutter-lg py-1">
+                  <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">TIMESTAMP</span>
+                </th>
+                <th scope="col" class="px-gutter-md py-1">
+                  <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">PROCESS</span>
+                </th>
+                <th scope="col" class="px-gutter-md py-1">
+                  <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">DESTINATION</span>
+                </th>
+                <th scope="col" class="px-gutter-md py-1">
+                  <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">ASN / ORG</span>
+                </th>
+                <th scope="col" class="px-gutter-lg py-1">
+                  <span data-design-text-token="label-xs" class="font-label text-label-xs text-on-surface-variant uppercase">LOCATION</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody id="streamTbody" class="divide-y divide-outline-variant">
+              <tr aria-selected="true" class="stream-row bg-primary-container/35 border-l-2 border-l-primary cursor-pointer transition-colors duration-state-change">
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">11:46:12 AM</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary">[stremio]</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span class="inline-flex items-center gap-gutter-xs">
+                    <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">104.21.48.12:6881</span>
+                    <span data-design-text-token="mono-xs" class="px-1.5 py-0.5 rounded-xs bg-amber-container text-on-amber-container border border-amber/40 font-mono text-mono-xs">:6881 [P2P]</span>
+                  </span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber">[AS13335 Cloudflare, Inc.]</span>
+                </td>
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-secondary-container">Frankfurt, DE</span>
+                </td>
+              </tr>
+              <tr aria-selected="false" class="stream-row hover:bg-surface-container-high/60 cursor-pointer transition-colors duration-state-change">
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">11:46:09 AM</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary">[firefox]</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">[2606:4700::6810:85e5]:443</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber">[AS13335 Cloudflare, Inc.]</span>
+                </td>
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-secondary">Ashburn, US</span>
+                </td>
+              </tr>
+              <tr aria-selected="false" class="stream-row hover:bg-surface-container-high/60 cursor-pointer transition-colors duration-state-change">
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">11:46:04 AM</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary">[vite]</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">140.82.121.4:443</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber">[AS36459 GitHub, Inc.]</span>
+                </td>
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-secondary">Ashburn, US</span>
+                </td>
+              </tr>
+              <tr aria-selected="false" class="stream-row hover:bg-surface-container-high/60 cursor-pointer transition-colors duration-state-change">
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">11:45:58 AM</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary">[curl]</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span class="inline-flex items-center gap-gutter-xs">
+                    <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">185.199.108.153:8080</span>
+                    <span data-design-text-token="mono-xs" class="px-1.5 py-0.5 rounded-xs bg-rose-container text-on-rose-container border border-rose/40 font-mono text-mono-xs">:8080 [ALT-HTTP]</span>
+                  </span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber">[AS54113 Fastly, Inc.]</span>
+                </td>
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-secondary">London, GB</span>
+                </td>
+              </tr>
+              <tr aria-selected="false" class="stream-row hover:bg-surface-container-high/60 cursor-pointer transition-colors duration-state-change">
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface-variant tabular-nums">11:45:51 AM</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-primary">[firefox]</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-on-surface tabular-nums">13.114.40.48:443</span>
+                </td>
+                <td class="px-gutter-md py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-amber">[AS16509 Amazon.com, Inc.]</span>
+                </td>
+                <td class="px-gutter-lg py-1">
+                  <span data-design-text-token="mono-xs" class="font-mono text-mono-xs text-secondary">Tokyo, JP</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    (function () {
+      // Drawer Tabs: INSPECTOR | SUMMARY
+      const tabInspector = document.getElementById('tabInspector');
+      const tabSummary = document.getElementById('tabSummary');
+      const panelInspector = document.getElementById('panelInspector');
+      const panelSummary = document.getElementById('panelSummary');
+
+      function activateTab(activeBtn, inactiveBtn, activePanel, inactivePanel) {
+        activeBtn.setAttribute('aria-selected', 'true');
+        activeBtn.classList.add('border-primary', 'bg-surface-container', 'text-primary');
+        activeBtn.classList.remove('border-transparent', 'text-on-surface-variant');
+        inactiveBtn.setAttribute('aria-selected', 'false');
+        inactiveBtn.classList.remove('border-primary', 'bg-surface-container', 'text-primary');
+        inactiveBtn.classList.add('border-transparent', 'text-on-surface-variant');
+        activePanel.hidden = false;
+        inactivePanel.hidden = true;
+      }
+
+      if (tabInspector && tabSummary) {
+        tabInspector.addEventListener('click', () => activateTab(tabInspector, tabSummary, panelInspector, panelSummary));
+        tabSummary.addEventListener('click', () => activateTab(tabSummary, tabInspector, panelSummary, panelInspector));
+      }
+
+      // Process Solo + Mute/Hide controls
+      const pills = document.querySelectorAll('.process-pill');
+      const allChip = document.querySelector('.solo-chip[data-process="ALL"]');
+      const filterBadge = document.getElementById('activeFilterBadge');
+      const filterLabel = document.getElementById('activeFilterLabel');
+      const clearFilterBtn = document.getElementById('clearFilterBtn');
+
+      function setSolo(proc) {
+        pills.forEach((p) => {
+          const isTarget = p.getAttribute('data-process') === proc;
+          if (isTarget) {
+            p.classList.remove('bg-surface-container-high', 'text-on-surface-variant', 'border-primary/15', 'bg-surface-container', 'border-outline');
+            p.classList.add('bg-primary-container', 'text-on-primary-container', 'border-primary/40');
+          } else if (p.getAttribute('data-muted') !== 'true') {
+            p.classList.remove('bg-primary-container', 'text-on-primary-container', 'border-primary/40');
+            p.classList.add('bg-surface-container-high', 'text-on-surface-variant', 'border-primary/15');
+          }
+        });
+        if (proc === 'ALL') {
+          allChip.classList.add('bg-primary-container', 'text-on-primary-container', 'border-primary/40');
+          allChip.classList.remove('bg-surface-container-high', 'text-on-surface-variant', 'border-primary/15');
+          filterBadge.hidden = true;
+        } else {
+          allChip.classList.remove('bg-primary-container', 'text-on-primary-container', 'border-primary/40');
+          allChip.classList.add('bg-surface-container-high', 'text-on-surface-variant', 'border-primary/15');
+          filterBadge.hidden = false;
+          filterLabel.textContent = 'FILTER: ' + proc;
+        }
+      }
+
+      if (allChip) allChip.addEventListener('click', () => setSolo('ALL'));
+      if (clearFilterBtn) clearFilterBtn.addEventListener('click', () => setSolo('ALL'));
+
+      pills.forEach((pill) => {
+        const proc = pill.getAttribute('data-process');
+        const soloBtn = pill.querySelector('.solo-btn');
+        const muteBtn = pill.querySelector('.mute-btn');
+        if (soloBtn) soloBtn.addEventListener('click', () => setSolo(proc));
+        if (muteBtn) {
+          muteBtn.addEventListener('click', () => {
+            const isMuted = pill.getAttribute('data-muted') === 'true';
+            pill.setAttribute('data-muted', String(!isMuted));
+            muteBtn.setAttribute('aria-pressed', String(!isMuted));
+            const icon = muteBtn.querySelector('.material-symbols-outlined');
+            if (!isMuted) {
+              soloBtn.classList.add('line-through');
+              pill.classList.add('bg-surface-container', 'border-outline', 'text-on-surface-variant/75');
+              pill.classList.remove('bg-surface-container-high', 'bg-primary-container', 'text-on-primary-container', 'border-primary/40', 'border-primary/15');
+              if (icon) icon.textContent = 'visibility_off';
+            } else {
+              soloBtn.classList.remove('line-through');
+              pill.classList.remove('bg-surface-container', 'border-outline', 'text-on-surface-variant/75');
+              pill.classList.add('bg-surface-container-high', 'text-on-surface-variant', 'border-primary/15');
+              if (icon) icon.textContent = 'visibility';
+            }
+          });
+        }
+      });
+
+      // Stream Freeze-Frame PAUSE / LIVE toggle
+      const freezeBtn = document.getElementById('streamFreezeBtn');
+      const freezeLabel = document.getElementById('streamFreezeLabel');
+      const bufferedBadge = document.getElementById('pausedBufferedBadge');
+      if (freezeBtn && freezeLabel && bufferedBadge) {
+        freezeBtn.addEventListener('click', () => {
+          const isPaused = freezeBtn.getAttribute('aria-pressed') === 'true';
+          freezeBtn.setAttribute('aria-pressed', String(!isPaused));
+          const icon = freezeBtn.querySelector('.material-symbols-outlined');
+          if (isPaused) {
+            bufferedBadge.hidden = true;
+            freezeLabel.textContent = 'PAUSE';
+            if (icon) icon.textContent = 'pause';
+            freezeBtn.classList.remove('bg-amber-container/70', 'text-on-amber-container', 'border-amber/40');
+            freezeBtn.classList.add('bg-surface-container-high', 'text-on-surface', 'border-primary/20');
+          } else {
+            bufferedBadge.hidden = false;
+            freezeLabel.textContent = 'LIVE';
+            if (icon) icon.textContent = 'play_arrow';
+            freezeBtn.classList.add('bg-amber-container/70', 'text-on-amber-container', 'border-amber/40');
+            freezeBtn.classList.remove('bg-surface-container-high', 'text-on-surface', 'border-primary/20');
+          }
+        });
+      }
+
+      // Dock collapse toggle
+      const collapseBtn = document.getElementById('collapseDockBtn');
+      const streamWrap = document.getElementById('streamTableWrap');
+      if (collapseBtn && streamWrap) {
+        collapseBtn.addEventListener('click', () => {
+          const expanded = collapseBtn.getAttribute('aria-expanded') === 'true';
+          collapseBtn.setAttribute('aria-expanded', String(!expanded));
+          streamWrap.hidden = expanded;
+          collapseBtn.querySelector('span').textContent = expanded ? '▸ EXPAND [L]' : '▾ COLLAPSE [L]';
+        });
+      }
+    })();
+  </script>
+
+
+</body></html>

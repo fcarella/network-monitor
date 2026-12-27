@@ -1,9 +1,15 @@
 /**
  * @file telemetryModel.ts
  * @brief Pure telemetry transformation helpers for connection lifecycle decay,
- *        Netlink throughput weighting, thermal color grading, and coordinate trunking.
+ *        Netlink throughput weighting, thermal color grading, coordinate trunking,
+ *        atypical port classification, Top Talkers aggregation, and AI triage snapshots.
  */
-import type { GlobeArc, GlobePoint, TrackedConnection } from '../types/telemetry';
+import type {
+  ConnectionOpenEvent,
+  GlobeArc,
+  GlobePoint,
+  TrackedConnection,
+} from '../types/telemetry';
 
 /** Duration over which a closed socket linearly fades from opacity 1.0 to 0.0 before removal. */
 export const FADE_DURATION_MS = 3000;
@@ -12,10 +18,98 @@ export const TICK_INTERVAL_MS = 80;
 /** Zero out a socket's instantaneous rate after 2.5s without a Netlink delta sample. */
 export const RATE_STALE_MS = 2500;
 
+/** Visual severity tier for highlighted non-standard or elevated-risk egress ports. */
+export type PortSeverity = 'amber' | 'rose';
+
+/** Classification badge metadata for a notable destination TCP port. */
+export interface PortBadge {
+  port: number;
+  tag: string;
+  label: string;
+  severity: PortSeverity;
+}
+
+/** Ranked aggregate entry used by the Summary drawer tab (Top Processes / Top ASNs). */
+export interface TopTalkerEntry {
+  key: string;
+  label: string;
+  bytes: number;
+  bytesPerSec: number;
+  share: number;
+  socketCount: number;
+}
+
+/** Aggregated Top Talkers and Top ASNs snapshot derived from tracked sockets. */
+export interface TopTalkersSummary {
+  processes: TopTalkerEntry[];
+  asns: TopTalkerEntry[];
+  totalBytes: number;
+  totalBytesPerSec: number;
+}
+
+/** Deterministic heuristic anomaly category surfaced to both the UI and local AI prompt. */
+export type AnomalyKind = 'port' | 'upload-heavy' | 'unattributed' | 'high-share';
+
+/** Flagged behavioral or port anomaly computed deterministically before LLM triage. */
+export interface TelemetryAnomaly {
+  key: string;
+  kind: AnomalyKind;
+  severity: PortSeverity;
+  label: string;
+  detail: string;
+}
+
+/** Compact JSON payload (~400-700 tokens) summarizing host telemetry for local LLM triage. */
+export interface TelemetryAiSnapshot {
+  capturedAt: string;
+  host: {
+    city?: string;
+    country?: string;
+    publicIp?: string;
+  };
+  totals: {
+    activeSockets: number;
+    decayingSockets: number;
+    bytesPerSec: number;
+    cumulativeBytes: number;
+  };
+  topProcesses: Array<{
+    process: string;
+    rate: string;
+    bytes: string;
+    sharePct: number;
+    sockets: number;
+  }>;
+  topAsns: Array<{
+    asn: string;
+    rate: string;
+    bytes: string;
+    sharePct: number;
+    sockets: number;
+  }>;
+  anomalies: TelemetryAnomaly[];
+  notableSockets: Array<{
+    process: string;
+    rawProcess?: string;
+    pid: number;
+    endpoint: string;
+    asn: string;
+    location: string;
+    sent: string;
+    received: string;
+    rate: string;
+    portTag?: string;
+    cmdline?: string;
+  }>;
+  recentDestinations: string[];
+}
+
 /** Inputs required to derive filtered 3D globe arcs, points, and aggregate rate metrics. */
 export interface DeriveTelemetryParams {
   connections: ReadonlyMap<string, TrackedConnection>;
   selectedProcess: string | null;
+  /** Optional process names hidden from rendered arcs/points (case-insensitive). */
+  mutedProcesses?: ReadonlySet<string>;
   isTrunked: boolean;
   hostLat: number;
   hostLng: number;
@@ -30,8 +124,50 @@ export interface DerivedTelemetryResult {
 }
 
 /**
+ * Classifies notable non-standard or elevated-risk destination TCP ports for subtle UI badges.
+ * Standard web/mail/DNS ports (e.g., 443, 80, 53) return `null` to keep displays uncluttered.
+ */
+export function classifyPort(port: number): PortBadge | null {
+  if (!Number.isFinite(port) || port <= 0) return null;
+
+  if ((port >= 6881 && port <= 6889) || port === 51413) {
+    return { port, tag: 'P2P', label: `:${port} [P2P]`, severity: 'amber' };
+  }
+
+  switch (port) {
+    case 21:
+      return { port, tag: 'FTP', label: ':21 [FTP]', severity: 'rose' };
+    case 22:
+      return { port, tag: 'SSH', label: ':22 [SSH]', severity: 'amber' };
+    case 23:
+      return { port, tag: 'TELNET', label: ':23 [TELNET]', severity: 'rose' };
+    case 1080:
+    case 3128:
+      return { port, tag: 'PROXY', label: `:${port} [PROXY]`, severity: 'amber' };
+    case 3389:
+      return { port, tag: 'RDP', label: ':3389 [RDP]', severity: 'rose' };
+    case 5900:
+    case 5901:
+      return { port, tag: 'VNC', label: `:${port} [VNC]`, severity: 'rose' };
+    case 6667:
+    case 6697:
+      return { port, tag: 'IRC', label: `:${port} [IRC]`, severity: 'amber' };
+    case 8000:
+    case 8080:
+    case 8443:
+    case 8888:
+      return { port, tag: 'ALT-HTTP', label: `:${port} [ALT-HTTP]`, severity: 'rose' };
+    case 9050:
+    case 9150:
+      return { port, tag: 'TOR', label: `:${port} [TOR]`, severity: 'rose' };
+    default:
+      return null;
+  }
+}
+
+/**
  * Maps relative traffic share (`0.0`–`1.0`) and decay opacity into a `[start, end]` RGBA gradient.
- * Tiers align with the Analyze Mode legend: cyan (<5%), amber (5–20%), magenta/white (>20%).
+ * Tiers align with the Analyze Mode legend: cyan (<5%), amber (5–20%), rose/white (>20%).
  */
 export function getThermalColor(share: number, opacity: number): [string, string] {
   if (share < 0.05) {
@@ -156,13 +292,290 @@ export function advanceConnectionLifecycle(
 }
 
 /**
+ * Computes ranked Top Processes and Top ASNs using the same weighted traffic-share formula
+ * as the globe thermal tiers.
+ */
+export function computeTopTalkers(
+  connections: ReadonlyMap<string, TrackedConnection>,
+  limit = 5
+): TopTalkersSummary {
+  let totalBytes = 0;
+  let totalBytesPerSec = 0;
+  const totalSockets = connections.size;
+
+  const procMap = new Map<string, { label: string; bytes: number; rate: number; count: number }>();
+  const asnMap = new Map<string, { label: string; bytes: number; rate: number; count: number }>();
+
+  connections.forEach((conn) => {
+    const rate = conn.status === 'active' ? conn.bytesPerSec : 0;
+    totalBytes += conn.bytes;
+    totalBytesPerSec += rate;
+
+    const procLabel = conn.process?.trim() || 'unknown';
+    const procKey = procLabel.toLowerCase();
+    const procEntry = procMap.get(procKey);
+    if (procEntry) {
+      procEntry.bytes += conn.bytes;
+      procEntry.rate += rate;
+      procEntry.count += 1;
+    } else {
+      procMap.set(procKey, { label: procLabel, bytes: conn.bytes, rate, count: 1 });
+    }
+
+    const asnLabel = formatAsnLabel(conn.asn, conn.org);
+    const asnKey = asnLabel.toLowerCase();
+    const asnEntry = asnMap.get(asnKey);
+    if (asnEntry) {
+      asnEntry.bytes += conn.bytes;
+      asnEntry.rate += rate;
+      asnEntry.count += 1;
+    } else {
+      asnMap.set(asnKey, { label: asnLabel, bytes: conn.bytes, rate, count: 1 });
+    }
+  });
+
+  const toRanked = (
+    map: Map<string, { label: string; bytes: number; rate: number; count: number }>
+  ): TopTalkerEntry[] => {
+    const list: TopTalkerEntry[] = [];
+    map.forEach((val, key) => {
+      list.push({
+        key,
+        label: val.label,
+        bytes: val.bytes,
+        bytesPerSec: val.rate,
+        share: computeTrafficShare(val.bytes, val.rate, totalBytes, totalBytesPerSec, totalSockets),
+        socketCount: val.count,
+      });
+    });
+
+    list.sort((a, b) => {
+      if (b.share !== a.share) return b.share - a.share;
+      if (b.bytesPerSec !== a.bytesPerSec) return b.bytesPerSec - a.bytesPerSec;
+      if (b.bytes !== a.bytes) return b.bytes - a.bytes;
+      return a.label.localeCompare(b.label);
+    });
+
+    return list.slice(0, Math.max(1, limit));
+  };
+
+  return {
+    processes: toRanked(procMap),
+    asns: toRanked(asnMap),
+    totalBytes,
+    totalBytesPerSec,
+  };
+}
+
+/**
+ * Builds a deterministic telemetry snapshot and anomaly list sized (~400-700 tokens) for local
+ * CPU-bound LLMs (`qwen3:1.7b`) as well as clipboard export.
+ */
+export function buildTelemetryAiSnapshot(
+  connections: ReadonlyMap<string, TrackedConnection>,
+  host: { city?: string; country?: string; publicIp?: string },
+  recentEvents: readonly ConnectionOpenEvent[]
+): TelemetryAiSnapshot {
+  const top = computeTopTalkers(connections, 5);
+  let activeSockets = 0;
+  let decayingSockets = 0;
+
+  const anomalies: TelemetryAnomaly[] = [];
+  const seenAnomalyKey = new Set<string>();
+  const orderedSockets: TrackedConnection[] = [];
+
+  connections.forEach((conn) => {
+    if (conn.status === 'active') activeSockets += 1;
+    else decayingSockets += 1;
+    orderedSockets.push(conn);
+
+    const portBadge = classifyPort(conn.destPort);
+    if (portBadge && !seenAnomalyKey.has(`port:${conn.key}`)) {
+      seenAnomalyKey.add(`port:${conn.key}`);
+      anomalies.push({
+        key: conn.key,
+        kind: 'port',
+        severity: portBadge.severity,
+        label: portBadge.label,
+        detail: `${conn.process || 'unknown'} → ${conn.destIp}:${conn.destPort} (${formatAsnLabel(conn.asn, conn.org)})`,
+      });
+    }
+
+    if (
+      conn.bytesSent >= 64 * 1024 &&
+      conn.bytesSent > Math.max(conn.bytesReceived * 2, 1) &&
+      !seenAnomalyKey.has(`up:${conn.key}`)
+    ) {
+      seenAnomalyKey.add(`up:${conn.key}`);
+      anomalies.push({
+        key: conn.key,
+        kind: 'upload-heavy',
+        severity: 'amber',
+        label: 'UPLOAD >2× DOWN',
+        detail: `${conn.process || 'unknown'} sent ${formatByteCount(conn.bytesSent)} vs ${formatByteCount(conn.bytesReceived)} received (${conn.destIp}:${conn.destPort})`,
+      });
+    }
+
+    if (
+      (conn.pid <= 0 || conn.process.toLowerCase() === 'unknown') &&
+      !seenAnomalyKey.has(`pid:${conn.key}`)
+    ) {
+      seenAnomalyKey.add(`pid:${conn.key}`);
+      anomalies.push({
+        key: conn.key,
+        kind: 'unattributed',
+        severity: 'amber',
+        label: 'UNATTRIBUTED PID',
+        detail: `${conn.destIp}:${conn.destPort} (${formatAsnLabel(conn.asn, conn.org)})`,
+      });
+    }
+  });
+
+  top.processes.forEach((proc) => {
+    if (proc.share >= 0.45 && proc.bytesPerSec > 0) {
+      anomalies.push({
+        key: `proc:${proc.key}`,
+        kind: 'high-share',
+        severity: 'rose',
+        label: `${(proc.share * 100).toFixed(0)}% SHARE`,
+        detail: `${proc.label} driving ${formatByteRate(proc.bytesPerSec)} across ${proc.socketCount} socket(s)`,
+      });
+    }
+  });
+
+  // Sort sockets by live rate, then cumulative bytes, capping at 8 notable sockets for compact context.
+  orderedSockets.sort((a, b) => {
+    if (b.bytesPerSec !== a.bytesPerSec) return b.bytesPerSec - a.bytesPerSec;
+    return b.bytes - a.bytes;
+  });
+
+  const notableSockets = orderedSockets.slice(0, 8).map((conn) => {
+    const portBadge = classifyPort(conn.destPort);
+    const loc = [conn.city || 'Unknown', conn.country || '??'].filter(Boolean).join(', ');
+    return {
+      process: conn.process || 'unknown',
+      rawProcess: conn.rawProcess && conn.rawProcess !== conn.process ? conn.rawProcess : undefined,
+      pid: conn.pid,
+      endpoint: `${conn.destIp}:${conn.destPort}`,
+      asn: formatAsnLabel(conn.asn, conn.org),
+      location: loc,
+      sent: formatByteCount(conn.bytesSent),
+      received: formatByteCount(conn.bytesReceived),
+      rate: formatByteRate(conn.bytesPerSec),
+      portTag: portBadge?.label,
+      cmdline: conn.cmdline ? conn.cmdline.slice(0, 120) : undefined,
+    };
+  });
+
+  const recentSet = new Set<string>();
+  const recentDestinations: string[] = [];
+  for (const evt of recentEvents) {
+    const entry = `${evt.process || 'unknown'} → ${evt.destIp}:${evt.destPort} (${formatAsnLabel(evt.asn, evt.org)}, ${evt.city || '??'})`;
+    if (!recentSet.has(entry)) {
+      recentSet.add(entry);
+      recentDestinations.push(entry);
+      if (recentDestinations.length >= 6) break;
+    }
+  }
+
+  return {
+    capturedAt: new Date().toISOString(),
+    host: {
+      city: host.city,
+      country: host.country,
+      publicIp: host.publicIp,
+    },
+    totals: {
+      activeSockets,
+      decayingSockets,
+      bytesPerSec: top.totalBytesPerSec,
+      cumulativeBytes: top.totalBytes,
+    },
+    topProcesses: top.processes.map((p) => ({
+      process: p.label,
+      rate: formatByteRate(p.bytesPerSec),
+      bytes: formatByteCount(p.bytes),
+      sharePct: Number((p.share * 100).toFixed(1)),
+      sockets: p.socketCount,
+    })),
+    topAsns: top.asns.map((a) => ({
+      asn: a.label,
+      rate: formatByteRate(a.bytesPerSec),
+      bytes: formatByteCount(a.bytes),
+      sharePct: Number((a.share * 100).toFixed(1)),
+      sockets: a.socketCount,
+    })),
+    anomalies: anomalies.slice(0, 8),
+    notableSockets,
+    recentDestinations,
+  };
+}
+
+/** Builds a constrained system + user prompt pair for whole-host telemetry triage. */
+export function buildSnapshotPrompt(snapshot: TelemetryAiSnapshot): {
+  system: string;
+  user: string;
+} {
+  return {
+    system:
+      'You are a Linux network telemetry analyst for NETMON. Use ONLY facts present in the JSON snapshot. Do not invent protocol mechanisms or unseen details. Be concise and direct.',
+    user:
+      'Analyze this Linux outbound TCP snapshot and reply with:\n' +
+      '1. **Activity Summary** (1-2 sentences on what apps dominate bandwidth)\n' +
+      '2. **Notable / Risk Signals** (bullet any flagged anomalies, upload-heavy ratios, unknown PIDs, or non-standard ports—or state "None observed")\n' +
+      '3. **What to Check Next** (1 concise actionable check)\n\n' +
+      `JSON:\n${JSON.stringify(snapshot)}`,
+  };
+}
+
+/** Builds a constrained system + user prompt pair explaining a single inspected socket. */
+export function buildSocketExplainPrompt(conn: TrackedConnection): {
+  system: string;
+  user: string;
+} {
+  const portBadge = classifyPort(conn.destPort);
+  const payload = {
+    process: conn.process || 'unknown',
+    rawProcess: conn.rawProcess,
+    pid: conn.pid,
+    state: conn.status === 'active' ? conn.state || 'ESTABLISHED' : 'CLOSING',
+    endpoint: `${conn.localIp}:${conn.localPort} -> ${conn.destIp}:${conn.destPort}`,
+    portFlag: portBadge?.label ?? null,
+    asn: formatAsnLabel(conn.asn, conn.org),
+    location: [conn.city || 'Unknown', conn.country || '??'].join(', '),
+    sent: formatByteCount(conn.bytesSent),
+    received: formatByteCount(conn.bytesReceived),
+    rate: formatByteRate(conn.bytesPerSec),
+    cmdline: conn.cmdline ?? null,
+  };
+
+  return {
+    system:
+      'You are a Linux network telemetry analyst. Explain this single outbound TCP socket using ONLY the provided JSON fields. Do not speculate beyond standard networking facts.',
+    user:
+      'In 3 short bullets explain:\n' +
+      '- **Service / ASN:** Who owns the remote endpoint and what role it typically serves\n' +
+      '- **Behavior & Ratio:** Whether the port, cmdline, and sent/received byte ratio look normal\n' +
+      '- **Assessment:** Normal vs worth investigating\n\n' +
+      `Socket JSON:\n${JSON.stringify(payload)}`,
+  };
+}
+
+/** Formats a self-contained prompt + JSON snapshot suitable for pasting into any external AI. */
+export function formatSnapshotForClipboard(snapshot: TelemetryAiSnapshot): string {
+  const { system, user } = buildSnapshotPrompt(snapshot);
+  return `${system}\n\n${user}`;
+}
+
+/**
  * Derives filtered exploded or coordinate-trunked `GlobeArc` and `GlobePoint` models.
  * Excludes Null Island `(0, 0)` coordinates and keeps traffic-share denominators global across
- * all tracked sockets even when a process filter is active.
+ * all tracked sockets even when a process solo filter or mute set is active.
  */
 export function deriveGlobeTelemetry({
   connections,
   selectedProcess,
+  mutedProcesses,
   isTrunked,
   hostLat,
   hostLng,
@@ -170,6 +583,12 @@ export function deriveGlobeTelemetry({
   let totalHostBytes = 0;
   let totalHostRate = 0;
   let liveSockets = 0;
+
+  const mutedLower = new Set<string>();
+  if (mutedProcesses && mutedProcesses.size > 0) {
+    mutedProcesses.forEach((proc) => mutedLower.add(proc.toLowerCase()));
+  }
+  const selectedLower = selectedProcess ? selectedProcess.toLowerCase() : null;
 
   const filtered: TrackedConnection[] = [];
   connections.forEach((conn) => {
@@ -179,7 +598,11 @@ export function deriveGlobeTelemetry({
       totalHostRate += conn.bytesPerSec;
     }
 
-    if (selectedProcess && conn.process.toLowerCase() !== selectedProcess.toLowerCase()) {
+    const procLower = (conn.process || '').toLowerCase();
+    if (selectedLower && procLower !== selectedLower) {
+      return;
+    }
+    if (!selectedLower && mutedLower.has(procLower)) {
       return;
     }
     if ((conn.latitude === 0 && conn.longitude === 0) || conn.opacity <= 0.02) {
@@ -205,6 +628,10 @@ export function deriveGlobeTelemetry({
       const stroke = Number((0.8 + Math.min(trafficShare * 8, 1) * 3.7).toFixed(2));
       const color = getThermalColor(trafficShare, conn.opacity);
       const asnLabel = formatAsnLabel(conn.asn, conn.org);
+      const portBadge = classifyPort(conn.destPort);
+      const portSuffix = portBadge
+        ? ` <span style="color:${portBadge.severity === 'rose' ? '#fb7185' : '#fbbf24'}">${escapeHtml(portBadge.label)}</span>`
+        : '';
 
       arcList.push({
         key: conn.key,
@@ -240,7 +667,7 @@ export function deriveGlobeTelemetry({
         coordKey: makeCoordKey(conn.latitude, conn.longitude),
         city: conn.city,
         country: conn.country,
-        label: `<b>[${escapeHtml(conn.process)}]</b> ${escapeHtml(conn.city || 'Unknown')}, ${escapeHtml(conn.country || '??')}<br/>${escapeHtml(conn.destIp)}:${conn.destPort}<br/>${escapeHtml(asnLabel)}<br/>${formatByteCount(conn.bytes)} · ${formatByteRate(conn.bytesPerSec)}`,
+        label: `<b>[${escapeHtml(conn.process)}]</b> ${escapeHtml(conn.city || 'Unknown')}, ${escapeHtml(conn.country || '??')}<br/>${escapeHtml(conn.destIp)}:${conn.destPort}${portSuffix}<br/>${escapeHtml(asnLabel)}<br/>${formatByteCount(conn.bytes)} · ${formatByteRate(conn.bytesPerSec)}`,
       });
     });
   } else {

@@ -2,7 +2,7 @@
  * @file NetworkGlobe.tsx
  * @brief WebGL 3D globe built on `globe.gl` and Three.js rendering vector country polygons,
  *        exact-anchor tilted 3D arc bundles, city labels, ripple rings, click-to-inspect/focus
- *        handlers, and Display Mode camera sweep.
+ *        handlers, frosted glass hover tooltips, and Display Mode camera sweep.
  */
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
@@ -15,6 +15,12 @@ import type {
   GlobePoint,
   InspectionSelection,
 } from '../types/telemetry';
+import {
+  classifyPort,
+  escapeHtml,
+  formatByteCount,
+  formatByteRate,
+} from '../utils/telemetryModel';
 
 /** Props accepted by `NetworkGlobe`. */
 interface NetworkGlobeProps {
@@ -96,16 +102,6 @@ const CLICK_DRAG_THRESHOLD_PX = 5;
 const TUBULAR_SEGMENTS = 44;
 const RADIAL_SEGMENTS = 8;
 
-/** Escapes dynamic text before embedding into HTML tooltip markup. */
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 /** Wraps signed longitude delta relative to `originLng` into `[-180, 180]` to avoid antimeridian jumps. */
 function wrapDeltaLng(targetLng: number, originLng: number): number {
   return ((targetLng - originLng + 540) % 360) - 180;
@@ -137,17 +133,11 @@ function computeTubeRadius(rawStroke: number, mode: AppMode): number {
   return clamp(rawStroke * 0.11, 0.15, 0.62);
 }
 
-/** Formats cumulative byte counts into compact human-readable units. */
-function formatByteCount(bytes: number): string {
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-/** Formats instantaneous throughput into `B/s`, `KB/s`, or `MB/s`. */
-function formatByteRate(bytesPerSec: number): string {
-  return `${formatByteCount(bytesPerSec)}/s`;
+/** Maps thermal share to the tooltip indicator dot hex color. */
+function getThermalDotHex(share: number): string {
+  if (share < 0.05) return '#38bdf8';
+  if (share < 0.20) return '#fbbf24';
+  return '#f43f5e';
 }
 
 /** Builds an `InspectionSelection` descriptor from a `GlobeArc`. */
@@ -162,7 +152,7 @@ function buildArcSelection(arc: GlobeArc): InspectionSelection {
   };
 }
 
-/** Builds escaped HTML tooltip markup describing an individual socket or aggregated trunk arc. */
+/** Builds escaped frosted-glass tooltip HTML matching the NETMON Cyber-NOC design system. */
 function formatArcTooltip(arc: GlobeArc): string {
   const city = escapeHtml(arc.city || 'Unknown');
   const country = escapeHtml(arc.country || '??');
@@ -170,14 +160,27 @@ function formatArcTooltip(arc: GlobeArc): string {
     arc.orgs.length > 0
       ? arc.orgs.slice(0, 2).join(', ') + (arc.orgs.length > 2 ? ` +${arc.orgs.length - 2}` : '')
       : 'Unknown ASN';
-  const header =
+  const dotColor = getThermalDotHex(arc.trafficShare);
+  const portBadge = arc.connectionCount === 1 ? classifyPort(arc.destPort) : null;
+  const badgeHtml = portBadge
+    ? `<span class="nm-port-badge nm-port-badge--${portBadge.severity}">${escapeHtml(portBadge.label)}</span>`
+    : '';
+  const procLine =
     arc.connectionCount > 1
-      ? `<b>${city}, ${country}</b><br/><b>[TRUNK ×${arc.connectionCount}]</b> ${escapeHtml(arc.process)}`
-      : `<b>[${escapeHtml(arc.process)}]</b> ${city}, ${country}<br/>${escapeHtml(arc.destIp)}:${arc.destPort}`;
+      ? `[TRUNK ×${arc.connectionCount}] ${escapeHtml(arc.process)}`
+      : `[${escapeHtml(arc.process)}] ${escapeHtml(arc.destIp)}:${arc.destPort}`;
   const status = arc.isDecaying ? ' <i>(Terminating...)</i>' : '';
-  const metrics = `${formatByteCount(arc.totalBytes)} · ${formatByteRate(arc.bytesPerSec)} (${(arc.trafficShare * 100).toFixed(1)}%)`;
+  const metrics = `${formatByteCount(arc.totalBytes)} · ${formatByteRate(arc.bytesPerSec)} (${(arc.trafficShare * 100).toFixed(1)}%)${status}`;
 
-  return `${header}<br/>${escapeHtml(orgSummary)}<br/>${metrics}${status}`;
+  return [
+    `<div class="nm-tooltip-head">`,
+    `<span class="nm-tooltip-title">${city}, ${country}</span>`,
+    `<span class="nm-tooltip-dot-wrap">${badgeHtml}<span class="nm-tooltip-dot${portBadge ? ' nm-tooltip-dot--risk' : ''}" style="background:${dotColor}"></span></span>`,
+    `</div>`,
+    `<div class="nm-tooltip-proc">${procLine}</div>`,
+    `<div class="nm-tooltip-asn">${escapeHtml(orgSummary)}</div>`,
+    `<div class="nm-tooltip-metrics">${metrics}</div>`,
+  ].join('');
 }
 
 /** Computes the Display Mode camera center, horizontal sway amplitude, and zoom altitude from active arcs. */
@@ -293,15 +296,45 @@ function buildTiltedCurve(
     .addScaledVector(sideRight, Math.sin(tiltRad))
     .normalize();
 
-  // Scale lift by 1 / cos(tiltRad) so tilted arches maintain clearance above the globe surface.
-  const minClearance = Math.max(0.11 * R, apexAltitudeFraction * R);
+  // Cubic Bezier midpoint only reaches 0.75 * controlHeight above the chord midpoint,
+  // and very long arcs need control points closer to the endpoints to avoid dipping underground.
+  const midRatio = clamp(mid.length() / R, 0, 1);
+  const endLerp = clamp(0.06 + 0.22 * midRatio, 0.06, 0.28);
+
+  const minClearance = Math.max(0.12 * R, apexAltitudeFraction * R);
   const neededRadialLift = Math.max(0, R - mid.length()) + minClearance;
-  const controlHeight = clamp(neededRadialLift / Math.max(0.54, Math.cos(tiltRad)), 0.10 * R, 1.20 * R);
+  let controlHeight = clamp(
+    (neededRadialLift * (4 / 3)) / Math.max(0.45, Math.cos(tiltRad)),
+    0.14 * R,
+    2.80 * R
+  );
 
-  const c1 = startV.clone().lerp(endV, 0.28).addScaledVector(archDir, controlHeight);
-  const c2 = startV.clone().lerp(endV, 0.72).addScaledVector(archDir, controlHeight);
+  const pA = startV.clone().lerp(endV, endLerp);
+  const pB = startV.clone().lerp(endV, 1 - endLerp);
 
-  return new THREE.CubicBezierCurve3(startV, c1, c2, endV);
+  const makeCurve = (h: number) =>
+    new THREE.CubicBezierCurve3(
+      startV,
+      pA.clone().addScaledVector(archDir, h),
+      pB.clone().addScaledVector(archDir, h),
+      endV
+    );
+
+  // Guarantee clearance along the entire span even on near-antipodal routes.
+  let curve = makeCurve(controlHeight);
+  const minAllowedRadius = R * 1.035;
+  for (let pass = 0; pass < 3; pass += 1) {
+    let minSampleR = Infinity;
+    for (const t of [0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9]) {
+      const r = curve.getPoint(t).length();
+      if (r < minSampleR) minSampleR = r;
+    }
+    if (minSampleR >= minAllowedRadius) break;
+    controlHeight = Math.min(3.2 * R, controlHeight + (minAllowedRadius - minSampleR) * 1.5);
+    curve = makeCurve(controlHeight);
+  }
+
+  return curve;
 }
 
 /**
@@ -437,10 +470,12 @@ export const NetworkGlobe: React.FC<NetworkGlobeProps> = ({
   const [countries, setCountries] = useState<{ features: object[] }>({ features: [] });
   const [hoverTooltip, setHoverTooltip] = useState<HoverTooltip | null>(null);
 
-  modeRef.current = mode;
-  hostLocationRef.current = hostLocation;
-  onInspectTargetRef.current = onInspectTarget;
-  onFocusHostRef.current = onFocusHost;
+  useEffect(() => {
+    modeRef.current = mode;
+    hostLocationRef.current = hostLocation;
+    onInspectTargetRef.current = onInspectTarget;
+    onFocusHostRef.current = onFocusHost;
+  }, [mode, hostLocation, onInspectTarget, onFocusHost]);
 
   // Load vector country boundaries (GeoJSON)
   useEffect(() => {
@@ -453,6 +488,7 @@ export const NetworkGlobe: React.FC<NetworkGlobeProps> = ({
   // Initialize WebGL Scene, custom tilted-arc group, and raycast hover/click listeners
   useEffect(() => {
     const container = containerRef.current;
+    const arcMeshMap = arcMeshMapRef.current;
     if (!container) return;
 
     // Workaround: handle Vite ESM/CJS interop where `globe.gl` may wrap the constructor on `.default`.
@@ -687,7 +723,7 @@ export const NetworkGlobe: React.FC<NetworkGlobeProps> = ({
       disposeGroup(arcGroup);
       scene.remove(arcGroup);
       arcGroupRef.current = null;
-      arcMeshMapRef.current.clear();
+      arcMeshMap.clear();
       container.innerHTML = '';
       globeInstanceRef.current = null;
     };
@@ -991,6 +1027,9 @@ export const NetworkGlobe: React.FC<NetworkGlobeProps> = ({
     }
   }, [arcs, points, hostLocation, mode]);
 
+  const tooltipLeft = hoverTooltip ? Math.min(hoverTooltip.x + 14, window.innerWidth - 310) : 0;
+  const tooltipTop = hoverTooltip ? Math.min(hoverTooltip.y + 14, window.innerHeight - 130) : 0;
+
   return (
     <>
       <div
@@ -1005,23 +1044,8 @@ export const NetworkGlobe: React.FC<NetworkGlobeProps> = ({
       />
       {hoverTooltip && (
         <div
-          style={{
-            position: 'fixed',
-            left: hoverTooltip.x + 14,
-            top: hoverTooltip.y + 14,
-            pointerEvents: 'none',
-            backgroundColor: 'rgba(15, 23, 42, 0.92)',
-            border: '1px solid rgba(56, 189, 248, 0.35)',
-            borderRadius: '6px',
-            padding: '8px 10px',
-            color: '#f8fafc',
-            fontFamily: 'monospace',
-            fontSize: '11px',
-            lineHeight: 1.45,
-            zIndex: 50,
-            maxWidth: '280px',
-            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.45)',
-          }}
+          className="nm-tooltip"
+          style={{ left: tooltipLeft, top: tooltipTop }}
           dangerouslySetInnerHTML={{ __html: hoverTooltip.html }}
         />
       )}
