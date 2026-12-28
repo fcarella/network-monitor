@@ -1,6 +1,6 @@
 # Network Monitor — Roadmap
 
-**Last Update:** 2026-12-28 06:52 EST
+**Last Update:** 2026-12-28 15:03 EST
 
 Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on Fedora with a **React + TypeScript + WebGL (`globe.gl`)** frontend and a local **C++20 / Qt6 terminal CLI (`netmon-cli`)**.
 
@@ -17,12 +17,12 @@ Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on
 - [x] Comprehensive root `README.md` (Quick Start, UI controls, `netmon-cli`, architecture, CLI/`systemd`, local AI setup, protocol, tests, and troubleshooting)
 
 ### Daemon (`daemon/netmon-daemon/`)
-- [x] `TelemetryServer`: non-blocking `QWebSocketServer` (`ws://0.0.0.0:8080`) + `QLocalServer` NDJSON IPC (`unix:///run/netmon/netmon.sock`)
+- [x] `TelemetryServer`: non-blocking `QWebSocketServer` (`ws://0.0.0.0:8080`) + `QLocalServer` NDJSON IPC (`unix:///run/netmon/netmon.sock`) with per-client `ClientFilter` subscriptions
 - [x] `ConnectionMonitor`: `/proc/net/tcp` scanner filtering loopback, link-local, multicast, RFC 1918, and CGNAT
 - [x] POSIX `::opendir`/`::readdir`/`::readlinkat` inode-to-PID resolution (immune to Qt `QDir::AllEntries` filtering of `S_IFSOCK` links across UIDs)
 - [x] `GeoResolver`: RAII memory-mapped `libmaxminddb` wrapper loading `GeoLite2-City.mmdb` and `GeoLite2-ASN.mmdb`
-- [x] Live `connection_open` (with `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `process`, `pid`, `state`), `traffic_update`, `connection_close`, `host_info`, and `heartbeat` events
-- [x] `netmon-cli`: standalone Unix Domain Socket CLI (`top`, `tail`, `snapshot`, `status`) with `CliTelemetryModel`
+- [x] Live `connection_open` (with `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `process`, `pid`, `state`), `traffic_update`, `connection_close`, `host_info`, `heartbeat`, `command_ack`, and `command_error` events
+- [x] `netmon-cli`: standalone Unix Domain Socket CLI (`top`, `tail`, `snapshot`, `status`, `daemon-status`, `set-interval`, `probe-origin`, `--min-rate`) with `CliTelemetryModel`
 
 ### Frontend (`web/`)
 - [x] Vite + React + TypeScript scaffold with `globe.gl` and `three`
@@ -83,7 +83,7 @@ Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on
 
 ### Daemon Service Enhancements
 - [x] In-memory active-socket replay buffer unicast to newly connected clients (no empty globe on page open)
-- [ ] Inbound WebSocket control messages for per-client subscriptions/filters — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
+- [x] Inbound WebSocket & IPC control messages (`set_filter`, `clear_filter`, `set_interval`, `probe_origin`, `get_status`) with per-client server-side filtering and `command_ack` / `command_error` replies — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
 - [x] Unix Domain Socket (`/run/netmon/netmon.sock`) for local CLI consumers (`top`, `tail`, `snapshot`, `status`) — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
 - [x] Graceful shutdown via POSIX `SIGINT`/`SIGTERM` handling
 - [x] Configurable port, scan interval, socket path, and DB paths via CLI flags (`--port`, `--interval`, `--socket`, `--city-db`, `--asn-db`) and `/etc/sysconfig/netmon-daemon-fc`

@@ -1,7 +1,8 @@
 /**
  * @file TestGeoAndServer.cpp
- * @brief QtTest unit suite covering GeoResolver graceful degradation / system DB lookup
- *        and TelemetryServer unicast/broadcast WebSocket + Unix Domain Socket behavior.
+ * @brief QtTest unit suite covering GeoResolver graceful degradation / system DB lookup,
+ *        TelemetryServer unicast/broadcast WebSocket + Unix Domain Socket behavior,
+ *        per-client subscription filters, clientMessageReceived, and interval clamping.
  */
 #include <QAbstractSocket>
 #include <QFileInfo>
@@ -18,6 +19,7 @@
 #include <QWebSocket>
 #include <QtTest>
 
+#include "ConnectionMonitor.h"
 #include "GeoResolver.h"
 #include "TelemetryServer.h"
 
@@ -45,6 +47,7 @@ private slots:
     void testGeoResolverSystemDatabasesIfPresent();
     void testTelemetryServerUnicastAndBroadcast();
     void testTelemetryServerUnixSocketUnicastAndBroadcast();
+    void testClientFiltersMessagesAndIntervalClamping();
 };
 
 void GeoAndServerTest::testGeoResolverMissingDatabases()
@@ -225,6 +228,83 @@ void GeoAndServerTest::testTelemetryServerUnixSocketUnicastAndBroadcast()
     QCOMPARE(server.clientCount(), 0);
     QVERIFY(!server.isLocalListening());
     QVERIFY(!QFileInfo::exists(sockPath));
+}
+
+void GeoAndServerTest::testClientFiltersMessagesAndIntervalClamping()
+{
+    const quint16 testPort = allocateEphemeralPort();
+    QVERIFY(testPort != 0);
+
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString sockPath = tempDir.filePath(QStringLiteral("ctrl.sock"));
+
+    TelemetryServer server(testPort, sockPath);
+    QVERIFY(server.start());
+    QVERIFY(server.isLocalListening());
+
+    QList<quint64> openedIds;
+    QObject::connect(&server, &TelemetryServer::clientSessionOpened,
+                     [&openedIds](quint64 id, const QString &) { openedIds.append(id); });
+    QSignalSpy clientMsgSpy(&server, &TelemetryServer::clientMessageReceived);
+
+    QLocalSocket localClient;
+    localClient.connectToServer(sockPath);
+    QTRY_COMPARE(openedIds.size(), 1);
+    const quint64 localId = openedIds[0];
+
+    QWebSocket wsClient;
+    wsClient.open(QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(testPort)));
+    QTRY_COMPARE(openedIds.size(), 2);
+    const quint64 wsId = openedIds[1];
+
+    QCOMPARE(server.clientIds().size(), 2);
+
+    // Per-client filter storage and matching against process & rawProcess.
+    ClientFilter filter;
+    filter.process = QStringLiteral("strem");
+    filter.minBytesPerSec = 50000.0;
+    QVERIFY(filter.isActive());
+    server.setClientFilter(localId, filter);
+    QCOMPARE(server.clientFilter(localId).process, QStringLiteral("strem"));
+    QCOMPARE(server.clientFilter(localId).minBytesPerSec, 50000.0);
+
+    QJsonObject matchProc;
+    matchProc[QStringLiteral("process")] = QStringLiteral("Stremio");
+    QJsonObject matchRaw;
+    matchRaw[QStringLiteral("process")] = QStringLiteral("server");
+    matchRaw[QStringLiteral("rawProcess")] = QStringLiteral("stremio-bin");
+    QJsonObject noMatch;
+    noMatch[QStringLiteral("process")] = QStringLiteral("firefox");
+    QVERIFY(TelemetryServer::matchesConnectionFilter(matchProc, filter));
+    QVERIFY(TelemetryServer::matchesConnectionFilter(matchRaw, filter));
+    QVERIFY(!TelemetryServer::matchesConnectionFilter(noMatch, filter));
+
+    // clientMessageReceived carries clientId for unicast replies.
+    localClient.write(QByteArrayLiteral("{\"cmd\":\"get_status\",\"requestId\":7}\n"));
+    localClient.flush();
+    QTRY_COMPARE(clientMsgSpy.count(), 1);
+    QCOMPARE(clientMsgSpy.at(0).at(0).toULongLong(), localId);
+    QCOMPARE(clientMsgSpy.at(0).at(2).toString(), QStringLiteral("{\"cmd\":\"get_status\",\"requestId\":7}"));
+
+    // Clear filter and verify disconnect cleanup.
+    server.clearClientFilter(localId);
+    QVERIFY(!server.clientFilter(localId).isActive());
+
+    server.setClientFilter(wsId, filter);
+    QVERIFY(server.clientFilter(wsId).isActive());
+    wsClient.close();
+    QTRY_COMPARE(server.webSocketClientCount(), 0);
+    QVERIFY(!server.clientFilter(wsId).isActive());
+
+    // Verify dynamic interval clamping on ConnectionMonitor.
+    ConnectionMonitor monitor(1000);
+    QCOMPARE(monitor.scanIntervalMs(), 1000);
+    QCOMPARE(monitor.setScanIntervalMs(50), 100);
+    QCOMPARE(monitor.setScanIntervalMs(99999), 60000);
+    QCOMPARE(monitor.setScanIntervalMs(500), 500);
+
+    server.stop();
 }
 
 QTEST_MAIN(GeoAndServerTest)

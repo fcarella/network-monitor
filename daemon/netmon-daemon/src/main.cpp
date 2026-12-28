@@ -1,11 +1,12 @@
 /**
  * @file main.cpp
  * @brief Entry point wiring CLI configuration, GeoResolver, HostOriginResolver, TelemetryServer,
- *        ConnectionMonitor, active-socket replay, systemd readiness/watchdog, and SIGINT/SIGTERM shutdown.
+ *        ConnectionMonitor, active-socket replay, bi-directional control commands, per-client
+ *        server-side filtering, systemd readiness/watchdog, and SIGINT/SIGTERM shutdown.
  *
  * Emits WebSocket and Unix Domain Socket JSON frames of type @c host_info, @c connection_open,
- * @c traffic_update, @c connection_close, and @c heartbeat. All timers and callbacks run on
- * the single @c QCoreApplication event loop.
+ * @c traffic_update, @c connection_close, @c heartbeat, @c command_ack, and @c command_error.
+ * All timers and callbacks run on the single @c QCoreApplication event loop.
  */
 #include <QCommandLineOption>
 #include <QCommandLineParser>
@@ -14,12 +15,15 @@
 #include <QDebug>
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
 #include <QSocketNotifier>
 #include <QTimer>
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <memory>
 #include <sys/socket.h>
@@ -80,6 +84,38 @@ bool installSignalHandlers()
     return true;
 }
 
+QJsonObject makeCommandAck(const QString &cmd, const QJsonObject &req, const QJsonObject &result = QJsonObject())
+{
+    QJsonObject resp;
+    resp[QStringLiteral("type")] = QStringLiteral("command_ack");
+    resp[QStringLiteral("timestamp")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    resp[QStringLiteral("cmd")] = cmd;
+    if (req.contains(QStringLiteral("requestId"))) {
+        resp[QStringLiteral("requestId")] = req.value(QStringLiteral("requestId"));
+    }
+    resp[QStringLiteral("ok")] = true;
+    if (!result.isEmpty()) {
+        resp[QStringLiteral("result")] = result;
+    }
+    return resp;
+}
+
+QJsonObject makeCommandError(const QString &cmd, const QJsonObject &req, const QString &error)
+{
+    QJsonObject resp;
+    resp[QStringLiteral("type")] = QStringLiteral("command_error");
+    resp[QStringLiteral("timestamp")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    if (!cmd.isEmpty()) {
+        resp[QStringLiteral("cmd")] = cmd;
+    }
+    if (req.contains(QStringLiteral("requestId"))) {
+        resp[QStringLiteral("requestId")] = req.value(QStringLiteral("requestId"));
+    }
+    resp[QStringLiteral("ok")] = false;
+    resp[QStringLiteral("error")] = error;
+    return resp;
+}
+
 } // namespace
 
 int main(int argc, char *argv[])
@@ -90,7 +126,7 @@ int main(int argc, char *argv[])
 
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("netmon-daemon-fc"));
-    app.setApplicationVersion(QStringLiteral("0.6.0"));
+    app.setApplicationVersion(QStringLiteral("0.7.0"));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(
@@ -161,7 +197,7 @@ int main(int argc, char *argv[])
     const QString asnDbPath = parser.value(asnDbOpt);
 
     qInfo() << "==========================================";
-    qInfo() << " Starting netmon-daemon-fc (Dual-Stack + Host Geo)";
+    qInfo() << " Starting netmon-daemon-fc (Dual-Stack + IPC Control)";
     qInfo() << "==========================================";
 
     if (!signalsInstalled) {
@@ -187,7 +223,7 @@ int main(int argc, char *argv[])
     // 3. Initialize Host Origin Resolver (60s refresh; declared after geoResolver so it destructs first)
     HostOriginResolver hostResolver(geoResolver, 60000, &app);
 
-    // Live snapshot of open connection_open payloads keyed by HostConnection::key() for client replay.
+    // Live snapshot of open connection_open payloads keyed by HostConnection::key() for replay and filtering.
     QHash<QString, QJsonObject> activePackets;
 
     const auto buildHostInfoPacket = [](const HostOriginInfo &origin) -> QJsonObject {
@@ -203,6 +239,29 @@ int main(int argc, char *argv[])
         packet[QStringLiteral("org")] = origin.location.org;
         packet[QStringLiteral("isValid")] = origin.isValid;
         return packet;
+    };
+
+    const auto replayActiveSocketsToClient = [&server, &activePackets](quint64 clientId) -> int {
+        if (activePackets.isEmpty()) {
+            return 0;
+        }
+        const ClientFilter filter = server.clientFilter(clientId);
+        QList<QJsonObject> replay;
+        replay.reserve(activePackets.size());
+        for (const QJsonObject &packet : activePackets) {
+            if (TelemetryServer::matchesConnectionFilter(packet, filter)) {
+                replay.append(packet);
+            }
+        }
+        // Sort chronologically so frontend recentEvents preserves newest-first ordering.
+        std::sort(replay.begin(), replay.end(), [](const QJsonObject &a, const QJsonObject &b) {
+            return a.value(QStringLiteral("timestamp")).toString() <
+                   b.value(QStringLiteral("timestamp")).toString();
+        });
+        for (const QJsonObject &packet : replay) {
+            server.sendToClient(clientId, packet);
+        }
+        return static_cast<int>(replay.size());
     };
 
     QObject::connect(&hostResolver, &HostOriginResolver::hostOriginUpdated,
@@ -224,30 +283,157 @@ int main(int argc, char *argv[])
 
     // Unicast host origin and all currently active sockets to newly connected WebSocket or Unix clients.
     QObject::connect(&server, &TelemetryServer::clientSessionOpened,
-                     [&server, &hostResolver, &activePackets, &buildHostInfoPacket](quint64 clientId, const QString &) {
+                     [&server, &hostResolver, &replayActiveSocketsToClient, &buildHostInfoPacket](quint64 clientId, const QString &) {
         const HostOriginInfo &origin = hostResolver.currentOrigin();
         if (origin.isValid) {
             server.sendToClient(clientId, buildHostInfoPacket(origin));
         }
 
-        if (!activePackets.isEmpty()) {
-            QList<QJsonObject> replay = activePackets.values();
-            // Sort chronologically so frontend recentEvents preserves newest-first ordering.
-            std::sort(replay.begin(), replay.end(), [](const QJsonObject &a, const QJsonObject &b) {
-                return a.value(QStringLiteral("timestamp")).toString() <
-                       b.value(QStringLiteral("timestamp")).toString();
-            });
-
-            for (const QJsonObject &packet : replay) {
-                server.sendToClient(clientId, packet);
-            }
-
-            qInfo() << "Replayed" << replay.size() << "active sockets to client" << clientId;
+        const int count = replayActiveSocketsToClient(clientId);
+        if (count > 0) {
+            qInfo() << "Replayed" << count << "active sockets to client" << clientId;
         }
     });
 
     // 4. Initialize Host Connection Monitor
     ConnectionMonitor monitor(scanIntervalMs, &app);
+
+    // 5. Bi-directional control commands from WebSocket or Unix Domain Socket clients
+    QObject::connect(&server, &TelemetryServer::clientMessageReceived,
+                     [&app, &server, &monitor, &hostResolver, &activePackets, &replayActiveSocketsToClient]
+                     (quint64 clientId, const QString &peerAddr, const QString &rawMessage) {
+        QJsonParseError parseError{};
+        const QJsonDocument doc = QJsonDocument::fromJson(rawMessage.toUtf8(), &parseError);
+        if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+            server.sendToClient(clientId, makeCommandError(QString(), QJsonObject(), QStringLiteral("Invalid JSON command")));
+            return;
+        }
+
+        const QJsonObject req = doc.object();
+        const QString cmd = req.value(QStringLiteral("cmd")).toString().trimmed();
+        if (cmd.isEmpty()) {
+            server.sendToClient(clientId, makeCommandError(QString(), req, QStringLiteral("Missing string field: cmd")));
+            return;
+        }
+
+        const QJsonValue paramsVal = req.value(QStringLiteral("params"));
+        if (!paramsVal.isUndefined() && !paramsVal.isNull() && !paramsVal.isObject()) {
+            server.sendToClient(clientId, makeCommandError(cmd, req, QStringLiteral("Field params must be an object")));
+            return;
+        }
+        const QJsonObject params = paramsVal.toObject();
+
+        if (cmd == QLatin1String("set_filter")) {
+            ClientFilter filter;
+            if (params.contains(QStringLiteral("process"))) {
+                const QJsonValue pv = params.value(QStringLiteral("process"));
+                if (!pv.isString()) {
+                    server.sendToClient(clientId, makeCommandError(cmd, req, QStringLiteral("params.process must be a string")));
+                    return;
+                }
+                filter.process = pv.toString().trimmed();
+            }
+            if (params.contains(QStringLiteral("excludeLocal"))) {
+                const QJsonValue ev = params.value(QStringLiteral("excludeLocal"));
+                if (!ev.isBool()) {
+                    server.sendToClient(clientId, makeCommandError(cmd, req, QStringLiteral("params.excludeLocal must be a boolean")));
+                    return;
+                }
+                filter.excludeLocal = ev.toBool();
+            }
+            if (params.contains(QStringLiteral("minBytesPerSec"))) {
+                const QJsonValue mv = params.value(QStringLiteral("minBytesPerSec"));
+                if (!mv.isDouble() || !std::isfinite(mv.toDouble()) || mv.toDouble() < 0.0) {
+                    server.sendToClient(clientId, makeCommandError(cmd, req, QStringLiteral("params.minBytesPerSec must be a non-negative number")));
+                    return;
+                }
+                filter.minBytesPerSec = mv.toDouble();
+            }
+            bool doReplay = false;
+            if (params.contains(QStringLiteral("replay"))) {
+                const QJsonValue rv = params.value(QStringLiteral("replay"));
+                if (!rv.isBool()) {
+                    server.sendToClient(clientId, makeCommandError(cmd, req, QStringLiteral("params.replay must be a boolean")));
+                    return;
+                }
+                doReplay = rv.toBool();
+            }
+
+            server.setClientFilter(clientId, filter);
+            qInfo() << "Updated filter for client" << clientId << "(" << peerAddr << "):"
+                    << "process=" << filter.process << "minBytesPerSec=" << filter.minBytesPerSec;
+
+            QJsonObject result;
+            result[QStringLiteral("filter")] = filter.toJson();
+            server.sendToClient(clientId, makeCommandAck(cmd, req, result));
+
+            if (doReplay) {
+                replayActiveSocketsToClient(clientId);
+            }
+            return;
+        }
+
+        if (cmd == QLatin1String("clear_filter")) {
+            server.clearClientFilter(clientId);
+            qInfo() << "Cleared filter for client" << clientId << "(" << peerAddr << ")";
+            QJsonObject result;
+            result[QStringLiteral("filter")] = ClientFilter{}.toJson();
+            server.sendToClient(clientId, makeCommandAck(cmd, req, result));
+            if (params.value(QStringLiteral("replay")).toBool(false)) {
+                replayActiveSocketsToClient(clientId);
+            }
+            return;
+        }
+
+        if (cmd == QLatin1String("set_interval")) {
+            const QJsonValue iv = params.value(QStringLiteral("scanIntervalMs"));
+            if (!iv.isDouble() || !std::isfinite(iv.toDouble())) {
+                server.sendToClient(clientId, makeCommandError(cmd, req, QStringLiteral("params.scanIntervalMs must be an integer (100-60000)")));
+                return;
+            }
+            const double rawInterval = iv.toDouble();
+            if (rawInterval < 100.0 || rawInterval > 60000.0) {
+                server.sendToClient(clientId, makeCommandError(cmd, req, QStringLiteral("params.scanIntervalMs must be between 100 and 60000")));
+                return;
+            }
+            const int applied = monitor.setScanIntervalMs(static_cast<int>(std::llround(rawInterval)));
+            qInfo() << "Scan interval updated to" << applied << "ms by client" << clientId << "(" << peerAddr << ")";
+            QJsonObject result;
+            result[QStringLiteral("scanIntervalMs")] = applied;
+            server.sendToClient(clientId, makeCommandAck(cmd, req, result));
+            return;
+        }
+
+        if (cmd == QLatin1String("probe_origin")) {
+            qInfo() << "Manual host origin probe triggered by client" << clientId << "(" << peerAddr << ")";
+            hostResolver.refreshNow();
+            QJsonObject result;
+            result[QStringLiteral("triggered")] = true;
+            server.sendToClient(clientId, makeCommandAck(cmd, req, result));
+            return;
+        }
+
+        if (cmd == QLatin1String("get_status")) {
+            QJsonObject clientsObj;
+            clientsObj[QStringLiteral("total")] = server.clientCount();
+            clientsObj[QStringLiteral("webSocket")] = server.webSocketClientCount();
+            clientsObj[QStringLiteral("local")] = server.localClientCount();
+
+            QJsonObject result;
+            result[QStringLiteral("version")] = app.applicationVersion();
+            result[QStringLiteral("port")] = server.port();
+            result[QStringLiteral("localSocketPath")] = server.localSocketPath();
+            result[QStringLiteral("localListening")] = server.isLocalListening();
+            result[QStringLiteral("scanIntervalMs")] = monitor.scanIntervalMs();
+            result[QStringLiteral("activeSockets")] = static_cast<int>(activePackets.size());
+            result[QStringLiteral("clients")] = clientsObj;
+            result[QStringLiteral("filter")] = server.clientFilter(clientId).toJson();
+            server.sendToClient(clientId, makeCommandAck(cmd, req, result));
+            return;
+        }
+
+        server.sendToClient(clientId, makeCommandError(cmd, req, QStringLiteral("Unknown command: %1").arg(cmd)));
+    });
 
     // Reference captures remain valid for the entire app.exec() loop because all objects live on main().
     // Event: New outbound external connection detected
@@ -297,7 +483,18 @@ int main(int argc, char *argv[])
             .arg(loc.country.isEmpty() ? QStringLiteral("??") : loc.country)
             .arg(asnLabel);
 
-        server.broadcast(packet);
+        const QList<quint64> clients = server.clientIds();
+        if (clients.isEmpty()) {
+            return;
+        }
+
+        const QString serialized = QString::fromUtf8(QJsonDocument(packet).toJson(QJsonDocument::Compact));
+        for (quint64 clientId : clients) {
+            const ClientFilter filter = server.clientFilter(clientId);
+            if (TelemetryServer::matchesConnectionFilter(packet, filter)) {
+                server.sendToClient(clientId, serialized);
+            }
+        }
     });
 
     // Event: Batched real kernel byte counters and throughput rates for active sockets
@@ -307,7 +504,7 @@ int main(int argc, char *argv[])
             return;
         }
 
-        // Keep replay counters fresh even while zero frontend clients are connected.
+        // Keep replay counters fresh even while zero clients are connected.
         for (const SocketTrafficSample &sample : samples) {
             auto it = activePackets.find(sample.key);
             if (it != activePackets.end()) {
@@ -316,42 +513,95 @@ int main(int argc, char *argv[])
             }
         }
 
-        if (server.clientCount() == 0) {
+        const QList<quint64> clients = server.clientIds();
+        if (clients.isEmpty()) {
             return;
         }
 
-        QJsonArray items;
-        for (const SocketTrafficSample &sample : samples) {
-            QJsonObject entry;
-            entry[QStringLiteral("key")] = sample.key;
-            entry[QStringLiteral("bytesSent")] = static_cast<qint64>(sample.bytesSent);
-            entry[QStringLiteral("bytesReceived")] = static_cast<qint64>(sample.bytesReceived);
-            entry[QStringLiteral("bytesPerSec")] = sample.bytesPerSec;
-            items.append(entry);
+        const QString timestamp = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        QString fullPayload;
+        bool fullBuilt = false;
+
+        for (quint64 clientId : clients) {
+            const ClientFilter filter = server.clientFilter(clientId);
+            if (!filter.isActive()) {
+                if (!fullBuilt) {
+                    QJsonArray items;
+                    for (const SocketTrafficSample &sample : samples) {
+                        QJsonObject entry;
+                        entry[QStringLiteral("key")] = sample.key;
+                        entry[QStringLiteral("bytesSent")] = static_cast<qint64>(sample.bytesSent);
+                        entry[QStringLiteral("bytesReceived")] = static_cast<qint64>(sample.bytesReceived);
+                        entry[QStringLiteral("bytesPerSec")] = sample.bytesPerSec;
+                        items.append(entry);
+                    }
+                    QJsonObject packet;
+                    packet[QStringLiteral("type")] = QStringLiteral("traffic_update");
+                    packet[QStringLiteral("timestamp")] = timestamp;
+                    packet[QStringLiteral("samples")] = items;
+                    fullPayload = QString::fromUtf8(QJsonDocument(packet).toJson(QJsonDocument::Compact));
+                    fullBuilt = true;
+                }
+                server.sendToClient(clientId, fullPayload);
+                continue;
+            }
+
+            QJsonArray filteredItems;
+            for (const SocketTrafficSample &sample : samples) {
+                if (filter.minBytesPerSec > 0.0 && sample.bytesPerSec < filter.minBytesPerSec) {
+                    continue;
+                }
+                if (!filter.process.isEmpty()) {
+                    const auto it = activePackets.constFind(sample.key);
+                    if (it == activePackets.constEnd() ||
+                        !TelemetryServer::matchesConnectionFilter(it.value(), filter)) {
+                        continue;
+                    }
+                }
+                QJsonObject entry;
+                entry[QStringLiteral("key")] = sample.key;
+                entry[QStringLiteral("bytesSent")] = static_cast<qint64>(sample.bytesSent);
+                entry[QStringLiteral("bytesReceived")] = static_cast<qint64>(sample.bytesReceived);
+                entry[QStringLiteral("bytesPerSec")] = sample.bytesPerSec;
+                filteredItems.append(entry);
+            }
+
+            if (!filteredItems.isEmpty()) {
+                QJsonObject packet;
+                packet[QStringLiteral("type")] = QStringLiteral("traffic_update");
+                packet[QStringLiteral("timestamp")] = timestamp;
+                packet[QStringLiteral("samples")] = filteredItems;
+                server.sendToClient(clientId, packet);
+            }
         }
-
-        QJsonObject packet;
-        packet[QStringLiteral("type")] = QStringLiteral("traffic_update");
-        packet[QStringLiteral("timestamp")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
-        packet[QStringLiteral("samples")] = items;
-
-        server.broadcast(packet);
     });
 
     // Event: Connection terminated / closed
     QObject::connect(&monitor, &ConnectionMonitor::connectionClosed,
                      [&server, &activePackets](const QString &connectionKey) {
-        activePackets.remove(connectionKey);
+        const QJsonObject closingPacket = activePackets.take(connectionKey);
+        const QList<quint64> clients = server.clientIds();
+        if (clients.isEmpty()) {
+            return;
+        }
 
         QJsonObject packet;
         packet[QStringLiteral("type")] = QStringLiteral("connection_close");
         packet[QStringLiteral("timestamp")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         packet[QStringLiteral("key")] = connectionKey;
+        const QString serialized = QString::fromUtf8(QJsonDocument(packet).toJson(QJsonDocument::Compact));
 
-        server.broadcast(packet);
+        for (quint64 clientId : clients) {
+            const ClientFilter filter = server.clientFilter(clientId);
+            if (filter.process.isEmpty() ||
+                closingPacket.isEmpty() ||
+                TelemetryServer::matchesConnectionFilter(closingPacket, filter)) {
+                server.sendToClient(clientId, serialized);
+            }
+        }
     });
 
-    // 5. Periodic heartbeat (suppressed when no WebSocket or Unix socket clients are attached)
+    // 6. Periodic heartbeat (suppressed when no WebSocket or Unix socket clients are attached)
     QTimer heartbeatTimer;
     QObject::connect(&heartbeatTimer, &QTimer::timeout, [&server]() {
         if (server.clientCount() > 0) {
@@ -363,7 +613,7 @@ int main(int argc, char *argv[])
     });
     heartbeatTimer.start(5000);
 
-    // 6. Optional systemd watchdog timer when WatchdogSec is configured
+    // 7. Optional systemd watchdog timer when WatchdogSec is configured
     QTimer watchdogTimer;
     const int watchdogMs = SystemdNotifier::watchdogIntervalMs();
     if (watchdogMs > 0) {
@@ -374,7 +624,7 @@ int main(int argc, char *argv[])
         qInfo() << "Systemd watchdog enabled with ping interval:" << watchdogMs << "ms";
     }
 
-    // 7. Graceful shutdown on SIGINT / SIGTERM via Qt event loop
+    // 8. Graceful shutdown on SIGINT / SIGTERM via Qt event loop
     std::unique_ptr<QSocketNotifier> signalNotifier;
     if (signalsInstalled) {
         signalNotifier = std::make_unique<QSocketNotifier>(g_signalFds[1], QSocketNotifier::Read, &app);

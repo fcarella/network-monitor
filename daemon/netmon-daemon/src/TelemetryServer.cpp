@@ -117,6 +117,8 @@ void TelemetryServer::stop()
         }
     }
 
+    m_clientFilters.clear();
+
     // Move out before disconnect/close so disconnect handlers cannot re-enter and mutate maps.
     const auto clients = std::exchange(m_clients, {});
     for (QWebSocket *client : clients) {
@@ -207,6 +209,56 @@ bool TelemetryServer::sendToClient(quint64 clientId, const QString &message)
     return false;
 }
 
+void TelemetryServer::setClientFilter(quint64 clientId, const ClientFilter &filter)
+{
+    if (!m_clients.contains(clientId) && !m_localClients.contains(clientId)) {
+        return;
+    }
+
+    if (!filter.isActive()) {
+        m_clientFilters.remove(clientId);
+        return;
+    }
+
+    m_clientFilters.insert(clientId, filter);
+}
+
+void TelemetryServer::clearClientFilter(quint64 clientId)
+{
+    m_clientFilters.remove(clientId);
+}
+
+ClientFilter TelemetryServer::clientFilter(quint64 clientId) const
+{
+    return m_clientFilters.value(clientId);
+}
+
+bool TelemetryServer::matchesConnectionFilter(const QJsonObject &connectionPacket,
+                                              const ClientFilter &filter)
+{
+    if (filter.process.isEmpty()) {
+        return true;
+    }
+
+    const QString proc = connectionPacket.value(QStringLiteral("process")).toString();
+    const QString rawProc = connectionPacket.value(QStringLiteral("rawProcess")).toString();
+    return proc.contains(filter.process, Qt::CaseInsensitive) ||
+           rawProc.contains(filter.process, Qt::CaseInsensitive);
+}
+
+QList<quint64> TelemetryServer::clientIds() const
+{
+    QList<quint64> ids;
+    ids.reserve(m_clients.size() + m_localClients.size());
+    for (auto it = m_clients.constBegin(); it != m_clients.constEnd(); ++it) {
+        ids.append(it.key());
+    }
+    for (auto it = m_localClients.constBegin(); it != m_localClients.constEnd(); ++it) {
+        ids.append(it.key());
+    }
+    return ids;
+}
+
 void TelemetryServer::onNewConnection()
 {
     QWebSocket *clientSocket = m_server->nextPendingConnection();
@@ -237,10 +289,14 @@ void TelemetryServer::onNewConnection()
 void TelemetryServer::onTextMessageReceived(const QString &message)
 {
     auto *clientSocket = qobject_cast<QWebSocket *>(sender());
+    const quint64 clientId = clientSocket ? clientSocket->property("netmonClientId").toULongLong() : 0ULL;
     const QString peerAddr = clientSocket ? clientSocket->peerAddress().toString() : QStringLiteral("unknown");
 
-    qDebug() << "Message from" << peerAddr << ":" << message;
+    qDebug() << "Message from" << peerAddr << "(id" << clientId << "):" << message;
     emit messageReceived(peerAddr, message);
+    if (clientId != 0) {
+        emit clientMessageReceived(clientId, peerAddr, message);
+    }
 }
 
 void TelemetryServer::onClientDisconnected()
@@ -256,6 +312,7 @@ void TelemetryServer::onClientDisconnected()
 
     if (clientId != 0) {
         m_clients.remove(clientId);
+        m_clientFilters.remove(clientId);
     }
     clientSocket->deleteLater();
 
@@ -324,6 +381,7 @@ void TelemetryServer::onLocalReadyRead()
             const QString msg = QString::fromUtf8(line);
             qDebug() << "Message from" << peerAddr << ":" << msg;
             emit messageReceived(peerAddr, msg);
+            emit clientMessageReceived(clientId, peerAddr, msg);
         }
     }
 }
@@ -341,6 +399,7 @@ void TelemetryServer::onLocalClientDisconnected()
     if (clientId != 0) {
         m_localClients.remove(clientId);
         m_localReadBuffers.remove(clientId);
+        m_clientFilters.remove(clientId);
     }
     localSocket->deleteLater();
 

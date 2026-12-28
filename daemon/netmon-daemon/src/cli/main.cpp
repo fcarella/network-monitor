@@ -17,6 +17,7 @@
 #include <QTimer>
 
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <memory>
@@ -152,17 +153,21 @@ void printUsage()
     QTextStream out(stdout);
     out << "Usage: netmon-cli <command> [options]\n\n"
         << "Commands:\n"
-        << "  top       Live terminal dashboard of processes, sockets, throughput, and ASNs\n"
-        << "  tail      Stream live connection_open events to stdout\n"
-        << "  snapshot  Output pre-aggregated TelemetryAiSnapshot JSON to stdout\n"
-        << "  status    Print a single-line status readout for bars (Waybar/tmux/i3)\n\n"
+        << "  top                Live terminal dashboard of processes, sockets, throughput, and ASNs\n"
+        << "  tail               Stream live connection_open events to stdout\n"
+        << "  snapshot           Output pre-aggregated TelemetryAiSnapshot JSON to stdout\n"
+        << "  status             Print a single-line status readout for bars (Waybar/tmux/i3)\n"
+        << "  daemon-status      Query live daemon status, client counts, and scan interval\n"
+        << "  set-interval <ms>  Update daemon socket scan interval (100-60000 ms)\n"
+        << "  probe-origin       Trigger an immediate host egress IP/GeoIP refresh\n\n"
         << "Options:\n"
         << "  -s, --socket <path>     Unix Domain Socket path (default: $NETMON_SOCKET or /run/netmon/netmon.sock)\n"
         << "  -i, --interval <ms>     Refresh interval for top mode in ms (default: 1000)\n"
-        << "  -p, --process <name>    Filter tail events by process substring (case-insensitive)\n"
+        << "  -p, --process <name>    Filter events server-side by process substring (case-insensitive)\n"
+        << "  -m, --min-rate <B/s>    Filter traffic_update samples server-side by minimum bytes/sec\n"
         << "      --closes            Include connection_close lines in tail mode\n"
-        << "      --json              Emit raw NDJSON (tail) or JSON (status)\n"
-        << "      --pretty            Pretty-print JSON output (snapshot / status --json)\n"
+        << "      --json              Emit JSON output (tail NDJSON, status, daemon-status, control acks)\n"
+        << "      --pretty            Pretty-print JSON output\n"
         << "  -w, --wait <ms>         Collection window in ms for snapshot/status (default: 1100 / 300)\n"
         << "  -h, --help              Show this help\n"
         << "  -v, --version           Show version\n";
@@ -178,7 +183,7 @@ int main(int argc, char *argv[])
 
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("netmon-cli"));
-    app.setApplicationVersion(QStringLiteral("0.6.0"));
+    app.setApplicationVersion(QStringLiteral("0.7.0"));
 
     const QString envSocket = qEnvironmentVariable("NETMON_SOCKET", QStringLiteral("/run/netmon/netmon.sock"));
 
@@ -196,6 +201,9 @@ int main(int argc, char *argv[])
     const QCommandLineOption processOpt(
         {QStringLiteral("p"), QStringLiteral("process")},
         QStringLiteral("Filter tail output by process substring."), QStringLiteral("name"));
+    const QCommandLineOption minRateOpt(
+        {QStringLiteral("m"), QStringLiteral("min-rate")},
+        QStringLiteral("Filter traffic_update samples by minimum bytes/sec."), QStringLiteral("B/s"));
     const QCommandLineOption closesOpt(
         QStringLiteral("closes"), QStringLiteral("Include connection_close events in tail mode."));
     const QCommandLineOption jsonOpt(
@@ -209,11 +217,15 @@ int main(int argc, char *argv[])
     parser.addOption(socketOpt);
     parser.addOption(intervalOpt);
     parser.addOption(processOpt);
+    parser.addOption(minRateOpt);
     parser.addOption(closesOpt);
     parser.addOption(jsonOpt);
     parser.addOption(prettyOpt);
     parser.addOption(waitOpt);
-    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("top | tail | snapshot | status"));
+    parser.addPositionalArgument(
+        QStringLiteral("command"),
+        QStringLiteral("top | tail | snapshot | status | daemon-status | set-interval | probe-origin"));
+    parser.addPositionalArgument(QStringLiteral("value"), QStringLiteral("Optional argument (e.g. scan interval ms)"), QStringLiteral("[value]"));
 
     if (!parser.parse(app.arguments())) {
         QTextStream(stderr) << parser.errorText() << "\n";
@@ -235,18 +247,49 @@ int main(int argc, char *argv[])
 
     const QString cmd = posArgs.first().trimmed().toLower();
     if (cmd != QLatin1String("top") && cmd != QLatin1String("tail") &&
-        cmd != QLatin1String("snapshot") && cmd != QLatin1String("status")) {
+        cmd != QLatin1String("snapshot") && cmd != QLatin1String("status") &&
+        cmd != QLatin1String("daemon-status") && cmd != QLatin1String("set-interval") &&
+        cmd != QLatin1String("probe-origin")) {
         QTextStream(stderr) << "Unknown command: " << cmd << "\n";
         printUsage();
         return 1;
     }
 
+    const bool isControlCmd = (cmd == QLatin1String("daemon-status") ||
+                               cmd == QLatin1String("set-interval") ||
+                               cmd == QLatin1String("probe-origin"));
+
+    int targetIntervalMs = 0;
+    if (cmd == QLatin1String("set-interval")) {
+        bool okInterval = false;
+        if (posArgs.size() < 2) {
+            QTextStream(stderr) << "Usage: netmon-cli set-interval <100-60000>\n";
+            return 1;
+        }
+        targetIntervalMs = posArgs.at(1).toInt(&okInterval);
+        if (!okInterval || targetIntervalMs < 100 || targetIntervalMs > 60000) {
+            QTextStream(stderr) << "Invalid scan interval: " << posArgs.at(1)
+                                << " (expected 100-60000 ms)\n";
+            return 1;
+        }
+    }
+
     const QString socketPath = parser.value(socketOpt).trimmed();
     const int refreshMs = qBound(200, parser.value(intervalOpt).toInt(), 60000);
     const QString processFilter = parser.value(processOpt).trimmed();
+    double minRate = 0.0;
+    if (parser.isSet(minRateOpt)) {
+        bool okRate = false;
+        minRate = parser.value(minRateOpt).toDouble(&okRate);
+        if (!okRate || !std::isfinite(minRate) || minRate < 0.0) {
+            QTextStream(stderr) << "Invalid --min-rate value: " << parser.value(minRateOpt)
+                                << " (expected non-negative number)\n";
+            return 1;
+        }
+    }
     const bool showCloses = parser.isSet(closesOpt);
-    const bool jsonMode = parser.isSet(jsonOpt);
     const bool prettyJson = parser.isSet(prettyOpt);
+    const bool jsonMode = parser.isSet(jsonOpt) || (prettyJson && cmd != QLatin1String("tail"));
     const int defaultWaitMs = (cmd == QLatin1String("snapshot")) ? 1100 : 300;
     const int waitMs = parser.isSet(waitOpt) ? qBound(50, parser.value(waitOpt).toInt(), 30000) : defaultWaitMs;
 
@@ -274,6 +317,14 @@ int main(int argc, char *argv[])
     QByteArray readBuffer;
     QTextStream out(stdout);
     bool cleanExit = false;
+    constexpr int kControlRequestId = 1;
+
+    const auto sendJsonCommand = [&](const QJsonObject &reqObj) {
+        QByteArray payload = QJsonDocument(reqObj).toJson(QJsonDocument::Compact);
+        payload.append('\n');
+        socket.write(payload);
+        socket.flush();
+    };
 
     const auto handleJsonLine = [&](const QByteArray &rawLine) {
         const QJsonDocument doc = QJsonDocument::fromJson(rawLine);
@@ -281,10 +332,62 @@ int main(int argc, char *argv[])
             return;
         }
         const QJsonObject obj = doc.object();
+        const QString type = obj.value(QStringLiteral("type")).toString();
+
+        if (type == QLatin1String("command_ack") || type == QLatin1String("command_error")) {
+            const bool ok = (type == QLatin1String("command_ack"));
+            if (isControlCmd && obj.value(QStringLiteral("requestId")).toInt(-1) == kControlRequestId) {
+                if (!ok) {
+                    const QString errMsg = obj.value(QStringLiteral("error")).toString(QStringLiteral("Unknown error"));
+                    QTextStream(stderr) << "Command failed: " << errMsg << "\n";
+                    cleanExit = true;
+                    socket.blockSignals(true);
+                    socket.disconnectFromServer();
+                    app.exit(1);
+                    return;
+                }
+                const QJsonObject res = obj.value(QStringLiteral("result")).toObject();
+                if (jsonMode) {
+                    const QByteArray bytes = QJsonDocument(res).toJson(
+                        prettyJson ? QJsonDocument::Indented : QJsonDocument::Compact);
+                    out << QString::fromUtf8(bytes) << "\n";
+                } else if (cmd == QLatin1String("daemon-status")) {
+                    const QJsonObject clients = res.value(QStringLiteral("clients")).toObject();
+                    const bool localUp = res.value(QStringLiteral("localListening")).toBool();
+                    out << QStringLiteral("Daemon v%1 | ws: %2 | sock: %3 (%4)\n")
+                               .arg(res.value(QStringLiteral("version")).toString(),
+                                    QString::number(res.value(QStringLiteral("port")).toInt()),
+                                    res.value(QStringLiteral("localSocketPath")).toString(),
+                                    localUp ? QStringLiteral("listening") : QStringLiteral("disabled"));
+                    out << QStringLiteral("Scan interval: %1 ms | Active sockets: %2\n")
+                               .arg(res.value(QStringLiteral("scanIntervalMs")).toInt())
+                               .arg(res.value(QStringLiteral("activeSockets")).toInt());
+                    out << QStringLiteral("Clients: %1 total (%2 ws, %3 local)\n")
+                               .arg(clients.value(QStringLiteral("total")).toInt())
+                               .arg(clients.value(QStringLiteral("webSocket")).toInt())
+                               .arg(clients.value(QStringLiteral("local")).toInt());
+                } else if (cmd == QLatin1String("set-interval")) {
+                    out << QStringLiteral("Scan interval updated to %1 ms.\n")
+                               .arg(res.value(QStringLiteral("scanIntervalMs")).toInt());
+                } else if (cmd == QLatin1String("probe-origin")) {
+                    out << "Host origin probe triggered.\n";
+                }
+                out.flush();
+                cleanExit = true;
+                socket.blockSignals(true);
+                socket.disconnectFromServer();
+                app.exit(0);
+                return;
+            }
+            if (!ok) {
+                QTextStream(stderr) << "Filter error: " << obj.value(QStringLiteral("error")).toString() << "\n";
+            }
+            return;
+        }
+
         model.applyMessage(obj, clock.elapsed());
 
         if (cmd == QLatin1String("tail")) {
-            const QString type = obj.value(QStringLiteral("type")).toString();
             if (!processFilter.isEmpty() && type == QLatin1String("connection_open")) {
                 const QString proc = obj.value(QStringLiteral("process")).toString();
                 if (!proc.contains(processFilter, Qt::CaseInsensitive)) {
@@ -364,6 +467,46 @@ int main(int argc, char *argv[])
     }
 
     QTimer topTimer;
+    if (isControlCmd) {
+        QJsonObject req;
+        req[QStringLiteral("requestId")] = kControlRequestId;
+        if (cmd == QLatin1String("daemon-status")) {
+            req[QStringLiteral("cmd")] = QStringLiteral("get_status");
+        } else if (cmd == QLatin1String("set-interval")) {
+            req[QStringLiteral("cmd")] = QStringLiteral("set_interval");
+            QJsonObject params;
+            params[QStringLiteral("scanIntervalMs")] = targetIntervalMs;
+            req[QStringLiteral("params")] = params;
+        } else if (cmd == QLatin1String("probe-origin")) {
+            req[QStringLiteral("cmd")] = QStringLiteral("probe_origin");
+        }
+        sendJsonCommand(req);
+
+        QTimer::singleShot(2000, &app, [&]() {
+            if (!cleanExit) {
+                QTextStream(stderr) << "Timed out waiting for daemon response.\n";
+                cleanExit = true;
+                socket.blockSignals(true);
+                socket.abort();
+                app.exit(1);
+            }
+        });
+    } else if (!processFilter.isEmpty() || minRate > 0.0) {
+        QJsonObject params;
+        if (!processFilter.isEmpty()) {
+            params[QStringLiteral("process")] = processFilter;
+        }
+        if (minRate > 0.0) {
+            params[QStringLiteral("minBytesPerSec")] = minRate;
+        }
+        params[QStringLiteral("replay")] = false;
+        QJsonObject req;
+        req[QStringLiteral("cmd")] = QStringLiteral("set_filter");
+        req[QStringLiteral("requestId")] = kControlRequestId;
+        req[QStringLiteral("params")] = params;
+        sendJsonCommand(req);
+    }
+
     if (cmd == QLatin1String("top")) {
         QObject::connect(&topTimer, &QTimer::timeout, &app, [&]() {
             model.expireStaleRates(clock.elapsed());

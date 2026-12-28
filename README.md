@@ -65,14 +65,20 @@ Once `netmon-daemon-fc.service` is running, `netmon-cli` connects to `/run/netmo
 # One-line status readout (great for Waybar / tmux / i3 bars)
 netmon-cli status
 
-# Stream live outbound socket opens (supports --process <name>, --closes, --json)
-netmon-cli tail
+# Stream live outbound socket opens (server-side filtering via --process / --min-rate)
+netmon-cli tail --process chrome --min-rate 10000
 
 # Live interactive terminal dashboard (processes, sockets, rates, ASNs)
 netmon-cli top
 
 # Export the pre-aggregated TelemetryAiSnapshot JSON (pipeable to jq)
 netmon-cli snapshot --pretty | jq .
+
+# Query and control the running daemon live over IPC
+netmon-cli daemon-status
+netmon-cli daemon-status --pretty
+netmon-cli set-interval 500
+netmon-cli probe-origin
 ```
 
 ### 4. Start the Web UI
@@ -271,6 +277,18 @@ sudo firewall-cmd --reload
 | `traffic_update` | Broadcast per scan (when bytes advance) | Batched `{ key, bytesSent, bytesReceived, bytesPerSec }` samples from `tcp_info` |
 | `connection_close` | Broadcast on socket teardown | Canonical `key` of closed socket (triggers 3s fade-out in UI) |
 | `heartbeat` | Broadcast every 5s (when >= 1 client attached) | Keepalive timestamp |
+| `command_ack` | Unicast to requesting client | Confirms inbound control command (`cmd`, optional `requestId`, `ok: true`, optional `result`) |
+| `command_error` | Unicast to requesting client | Reports invalid JSON, unknown command, or invalid parameters (`ok: false`, `error`) |
+
+### Inbound Control Commands (WebSocket or Unix Socket NDJSON)
+
+| Command `cmd` | `params` | Purpose |
+|---|---|---|
+| `set_filter` | `{ process?, excludeLocal?, minBytesPerSec?, replay? }` | Apply a per-client server-side filter (optionally replay matching active sockets) |
+| `clear_filter` | `{ replay? }` | Clear the requesting client's server-side filter |
+| `set_interval` | `{ scanIntervalMs }` (`100–60000`) | Dynamically update the daemon's socket scan interval |
+| `probe_origin` | *(none)* | Trigger an immediate `HostOriginResolver` egress IP/GeoIP refresh |
+| `get_status` | *(none)* | Return version, ports, socket path, scan interval, active sockets, client counts, and caller filter |
 
 ---
 
@@ -287,7 +305,7 @@ ctest --test-dir build --output-on-failure
 
 Suites:
 - `ConnectionMonitorTest`: IPv4/IPv6 normalization, public-route filtering, smart process attribution, `/proc/net/tcp{,6}` fixture parsing, and socket reconciliation signals.
-- `GeoAndServerTest`: MaxMind missing-DB degradation, system `.mmdb` lookup, and `TelemetryServer` unicast/broadcast WebSocket + Unix Domain Socket session lifecycle.
+- `GeoAndServerTest`: MaxMind missing-DB degradation, system `.mmdb` lookup, `TelemetryServer` unicast/broadcast WebSocket + Unix Domain Socket session lifecycle, per-client `ClientFilter` storage/matching/cleanup, `clientMessageReceived`, and `ConnectionMonitor::setScanIntervalMs` clamping.
 - `CliModelTest`: `netmon-cli` port classification, tail line formatting, NDJSON ingestion, weighted Top Talkers ranking, and `TelemetryAiSnapshot` generation.
 
 ### Frontend (`Vitest` + `oxlint` + TypeScript)

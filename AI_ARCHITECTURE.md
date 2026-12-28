@@ -19,11 +19,14 @@ Monorepo combining a headless **C++20 / Qt6 daemon** (`daemon/netmon-daemon/`), 
      └── QTimer heartbeat     (5000ms; suppressed when clientCount() == 0) ──► broadcast(heartbeat)
 
     cli/main.cpp (netmon-cli)
-     └── CliTelemetryModel    (QLocalSocket client -> /run/netmon/netmon.sock)
+     └── CliTelemetryModel    (QLocalSocket client -> /run/netmon/netmon.sock; --process/--min-rate -> set_filter)
           ├── top             (live ANSI dashboard: host, Top Processes, active sockets)
           ├── tail            (live stream of connection_open / close / --json lines)
           ├── snapshot        (pre-aggregated TelemetryAiSnapshot JSON to stdout)
-          └── status          (single-line Waybar / tmux / i3 readout)
+          ├── status          (single-line Waybar / tmux / i3 readout)
+          ├── daemon-status   (get_status control command)
+          ├── set-interval    (set_interval control command, 100-60000 ms)
+          └── probe-origin    (probe_origin control command)
 
 - **Daemon I/O:** Linux Netlink `NETLINK_SOCK_DIAG` (`AF_INET` + `AF_INET6`, `IPPROTO_TCP`, `INET_DIAG_INFO`); fallback `/proc/net/tcp` + `/proc/net/tcp6`; process attribution via POSIX `::opendir`/`::readdir`/`::readlinkat` on `/proc/<pid>/fd/*`, `/proc/<pid>/comm`, `/proc/<pid>/cmdline`, `/proc/<pid>/environ` (`FLATPAK_ID=`); HTTPS egress lookup (`ipinfo.io/json`); local MaxMind `.mmdb` mmap files; `QLocalServer` Unix socket (`/run/netmon/netmon.sock`, `WorldAccessOption`, `RuntimeDirectory=netmon`). No disk persistence.
 - **Process attribution:** Native binaries keep `comm`. Generic runtimes (`node`, `python*`, `java`, `ruby`, `perl`, `bun`, `deno`, `sh`, `bash`, `electron`) resolve via `FLATPAK_ID` suffix, `-jar`/`-m`, `/app/libexec/<app>/`, `node_modules/.bin/<tool>`, or parent dir for generic stems (`server`, `index`, `main`, `app`, `cli`, `run`, `start`, `entry`).
@@ -50,21 +53,23 @@ Monorepo combining a headless **C++20 / Qt6 daemon** (`daemon/netmon-daemon/`), 
 ## 2. Public Interfaces & Protocol Contracts
 
 ### WebSocket & Unix Domain Socket JSON Frames (`ws://0.0.0.0:8080` & `unix:///run/netmon/netmon.sock`)
-WebSocket sends text frames; the Unix Domain Socket sends identical compact UTF-8 JSON delimited by `\n` (NDJSON). All timestamps are ISO-8601 UTC with ms (`Qt::ISODateWithMs`). Canonical socket key: `<localIp>:<localPort>-><remoteIp>:<remotePort>` with IPv6 bracketed (`[ip]:port`). Inbound lines/frames emit `TelemetryServer::messageReceived` (no inbound control commands are handled yet).
+WebSocket sends text frames; the Unix Domain Socket sends identical compact UTF-8 JSON delimited by `\n` (NDJSON). All timestamps are ISO-8601 UTC with ms (`Qt::ISODateWithMs`). Canonical socket key: `<localIp>:<localPort>-><remoteIp>:<remotePort>` with IPv6 bracketed (`[ip]:port`). Inbound JSON commands (`set_filter`, `clear_filter`, `set_interval`, `probe_origin`, `get_status`) emit `TelemetryServer::clientMessageReceived(clientId, peerAddress, message)` and receive unicast `command_ack` or `command_error` replies preserving any `requestId`.
 
 | `type` | Key fields | Trigger / Notes |
 |---|---|---|
 | `host_info` | `publicIp`, `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `isValid` | On origin change & unicast replayed on `clientSessionOpened` |
-| `connection_open` | `key`, `localIp`, `localPort`, `destIp`, `destPort`, `process`, `rawProcess`, `cmdline`, `pid`, `state`, `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `bytesSent`, `bytesReceived` | New `ESTABLISHED`/`SYN_SENT` public TCP socket; `cmdline` capped at 240 chars; active buffer replayed unicast on connect |
-| `traffic_update` | `samples: [{ key, bytesSent, bytesReceived, bytesPerSec }]` | Emitted only when `tcpi_bytes_acked` or `tcpi_bytes_received` advances; suppressed if `clientCount() == 0` |
-| `connection_close` | `key` | Socket absent from latest scan |
+| `connection_open` | `key`, `localIp`, `localPort`, `destIp`, `destPort`, `process`, `rawProcess`, `cmdline`, `pid`, `state`, `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `bytesSent`, `bytesReceived` | New `ESTABLISHED`/`SYN_SENT` public TCP socket; `cmdline` capped at 240 chars; filtered per client `ClientFilter::process`; active buffer replayed unicast on connect |
+| `traffic_update` | `samples: [{ key, bytesSent, bytesReceived, bytesPerSec }]` | Emitted only when `tcpi_bytes_acked` or `tcpi_bytes_received` advances; filtered per client (`process` + `minBytesPerSec`); suppressed if `clientCount() == 0` |
+| `connection_close` | `key` | Socket absent from latest scan; filtered per client `ClientFilter::process` (ignores `minBytesPerSec`) |
 | `heartbeat` | `timestamp` | Every 5000ms while `clientCount() > 0` |
+| `command_ack` | `cmd`, `requestId?`, `ok: true`, `result?` | Unicast reply to valid inbound control command |
+| `command_error` | `cmd?`, `requestId?`, `ok: false`, `error` | Unicast reply to malformed or invalid inbound control command |
 
 ### Key C++ APIs (`daemon/netmon-daemon/src/`)
-- `ConnectionMonitor(int scanIntervalMs = 1000, QObject *parent = nullptr)`: `start()`, `stop()`, statics `normalizeAddress()`, `isPublicRoutable()`, `deriveProcessName()`.
+- `ConnectionMonitor(int scanIntervalMs = 1000, QObject *parent = nullptr)`: `start()`, `stop()`, `scanIntervalMs()`, `setScanIntervalMs(int)` (clamped `100–60000` ms, reschedules active timer immediately), statics `normalizeAddress()`, `isPublicRoutable()`, `deriveProcessName()`.
 - `GeoResolver(cityDbPath = "/usr/share/GeoIP/GeoLite2-City.mmdb", asnDbPath = "/usr/share/GeoIP/GeoLite2-ASN.mmdb")`: `isLoaded()`, `isAsnLoaded()`, `lookup(ip) const`. City & ASN degrade independently.
 - `HostOriginResolver(const GeoResolver &, int refreshIntervalMs = 60000, QObject *parent = nullptr)`: `start()`, `stop()`, `refreshNow()`, `currentOrigin()`. Note: `probeEndpoint(int)` is declared in `.h` but unimplemented.
-- `TelemetryServer(quint16 port = 8080, const QString &localSocketPath = QString(), QObject *parent = nullptr)` (+ 2-arg `(port, parent)` overload): `setLocalSocketPath()`, `localSocketPath()`, `isLocalListening()`, `start()`, `stop()`, `broadcast(QJsonObject|QString)`, `port()`, `clientCount()` (WS + local), `webSocketClientCount()`, `localClientCount()`, `sendToClient()`.
+- `TelemetryServer(quint16 port = 8080, const QString &localSocketPath = QString(), QObject *parent = nullptr)` (+ 2-arg `(port, parent)` overload): `setLocalSocketPath()`, `localSocketPath()`, `isLocalListening()`, `start()`, `stop()`, `broadcast(QJsonObject|QString)`, `setClientFilter()`, `clearClientFilter()`, `clientFilter()`, `matchesConnectionFilter()`, `clientIds()`, `port()`, `clientCount()` (WS + local), `webSocketClientCount()`, `localClientCount()`, `sendToClient()`, signals `clientMessageReceived` & `messageReceived`.
 - `CliTelemetryModel` (`src/cli/CliTelemetryModel.h`): `applyMessage()`, `expireStaleRates()`, `sortedSockets()`, `computeTopTalkers()`, `buildAiSnapshot()`, `classifyPort()`, `formatTailLine()`.
 
 ### Key TypeScript Contracts & Controls (`web/src/`)
@@ -81,7 +86,7 @@ WebSocket sends text frames; the Unix Domain Socket sends identical compact UTF-
 
 ## 3. Critical Invariants, Ownership, Concurrency & Workarounds
 
-- **Single-threaded daemon (no mutexes):** `TelemetryServer::m_clients`, `TelemetryServer::m_localClients`, `ConnectionMonitor::m_activeConnections`, etc., are unguarded; all signals/timers must stay on the `QCoreApplication` thread.
+- **Single-threaded daemon (no mutexes):** `TelemetryServer::m_clients`, `TelemetryServer::m_localClients`, `TelemetryServer::m_clientFilters`, `ConnectionMonitor::m_activeConnections`, etc., are unguarded; all signals/timers must stay on the `QCoreApplication` thread. `m_clientFilters` entries are removed on client disconnect and cleared in `stop()`.
 - **Destruction order:** `GeoResolver` must outlive `HostOriginResolver` (declared earlier in `main.cpp`). `GeoResolver` deletes copy/move to prevent double `MMDB_close()`.
 - **Signal teardown:** `TelemetryServer::stop()` moves `m_clients` and `m_localClients` out via `std::exchange` and calls `disconnect()` before `close()`/`abort()`/`deleteLater()` to stop re-entrant mutation. In `netmon-cli`, `socket.isOpen()` guards `drainSocket()` and `socket.blockSignals(true)` precedes `abort()` on `SIGINT`/`SIGTERM`.
 - **Unix socket startup & permissions:** `TelemetryServer::startLocalServer()` probes any existing socket before calling `QLocalServer::removeServer()`, binds with `QLocalServer::WorldAccessOption` so local users can run `netmon-cli` when `netmon-daemon-fc` runs under `DynamicUser=yes`, and logs a non-fatal warning on unprivileged manual runs without `/run/netmon` write access (passing `--socket none` disables it explicitly).
@@ -110,7 +115,7 @@ WebSocket sends text frames; the Unix Domain Socket sends identical compact UTF-
 - Build: `cmake -B build -G Ninja && cmake --build build` (`CMakeLists.txt` auto-symlinks `build/compile_commands.json` -> daemon root for `clangd`).
 - Test: `ctest --test-dir build --output-on-failure` (`ConnectionMonitorTest`, `GeoAndServerTest`, `CliModelTest`).
 - Install & Run: `sudo cmake --install build --prefix /usr/local` installs both `netmon-daemon-fc` and `netmon-cli`; `systemctl enable --now netmon-daemon-fc.service` binds `ws://0.0.0.0:8080` and `unix:///run/netmon/netmon.sock` (`RuntimeDirectory=netmon`). For unprivileged local testing, pass `--socket /tmp/netmon.sock` (or `--socket none`). Check port conflicts with `ss -tulpn | grep 8080`.
-- CLI usage: `netmon-cli status`, `netmon-cli tail`, `netmon-cli top`, `netmon-cli snapshot --pretty | jq .` (respects `--socket` and `$NETMON_SOCKET`).
+- CLI usage: `netmon-cli status`, `netmon-cli tail [--process <name>] [--min-rate <B/s>]`, `netmon-cli top [--process <name>] [--min-rate <B/s>]`, `netmon-cli snapshot --pretty | jq .`, `netmon-cli daemon-status [--pretty]`, `netmon-cli set-interval <ms>`, `netmon-cli probe-origin` (respects `--socket` and `$NETMON_SOCKET`).
 
 ### Frontend (`web/`)
 - Dev: `npm run dev` (Vite `^8.4.5`, React `^19.3.1`, TS `~7.1.2`, `globe.gl` `^2.46.2`, `three` `^0.188.0`).

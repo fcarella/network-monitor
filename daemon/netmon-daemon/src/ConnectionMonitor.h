@@ -17,6 +17,7 @@
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <algorithm>
 
 /**
  * @brief Process metadata resolved from a socket inode via @c /proc.
@@ -94,6 +95,22 @@ public:
     bool start();
     /** @brief Stops the periodic scan timer (also invoked by the destructor). */
     void stop();
+
+    /** @brief Returns the configured socket scan interval in milliseconds. */
+    [[nodiscard]] int scanIntervalMs() const { return m_scanIntervalMs; }
+
+    /**
+     * @brief Updates the scan interval (clamped to 100-60000 ms) and reschedules
+     *        the active timer immediately if running.
+     * @return The applied clamped interval in milliseconds.
+     */
+    int setScanIntervalMs(int intervalMs) {
+        m_scanIntervalMs = std::clamp(intervalMs, 100, 60000);
+        if (m_scanTimer && m_scanTimer->isActive()) {
+            m_scanTimer->setInterval(m_scanIntervalMs);
+        }
+        return m_scanIntervalMs;
+    }
 
     /**
      * @brief Normalizes IPv4-mapped IPv6 addresses (@c ::ffff:x.x.x.x) into native IPv4 @c QHostAddress.

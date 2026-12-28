@@ -1,13 +1,14 @@
 /**
  * @file TelemetryServer.h
  * @brief Non-blocking WebSocket and Unix Domain Socket server broadcasting and
- *        unicasting JSON telemetry frames to browser and local CLI clients.
+ *        unicasting JSON telemetry frames with per-client subscription filters.
  */
 #pragma once
 
 #include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
+#include <QList>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QObject>
@@ -17,13 +18,37 @@
 #include <memory>
 
 /**
+ * @brief Per-client server-side subscription filter configured via inbound @c set_filter commands.
+ */
+struct ClientFilter {
+    QString process;            ///< Case-insensitive substring matched against process or rawProcess.
+    bool excludeLocal{false};   ///< Reserved for future gateway LAN filtering (daemon is public-only).
+    double minBytesPerSec{0.0}; ///< Minimum throughput threshold applied to @c traffic_update samples.
+
+    /** @brief Returns true when any filter constraint is active. */
+    [[nodiscard]] bool isActive() const {
+        return !process.isEmpty() || minBytesPerSec > 0.0 || excludeLocal;
+    }
+
+    /** @brief Serializes this filter into a JSON object for @c command_ack / @c get_status replies. */
+    [[nodiscard]] QJsonObject toJson() const {
+        QJsonObject obj;
+        obj[QStringLiteral("process")] = process;
+        obj[QStringLiteral("excludeLocal")] = excludeLocal;
+        obj[QStringLiteral("minBytesPerSec")] = minBytesPerSec;
+        return obj;
+    }
+};
+
+/**
  * @brief Manages WebSocket (@c ws://) and local Unix Domain Socket (@c unix://) client
- *        sessions and distributes network telemetry events.
+ *        sessions, per-client subscription filters, and telemetry distribution.
  *
  * WebSocket frames use @c QWebSocketServer::NonSecureMode bound to @c QHostAddress::Any.
  * Unix Domain Socket frames use compact line-delimited UTF-8 JSON (NDJSON).
- * Must be driven from a single Qt event-loop thread (@c m_clients and @c m_localClients
- * are not mutex-guarded). Client sockets are scheduled for deletion via @c deleteLater().
+ * Must be driven from a single Qt event-loop thread (@c m_clients, @c m_localClients,
+ * and @c m_clientFilters are not mutex-guarded). Client sockets are scheduled for deletion
+ * via @c deleteLater().
  */
 class TelemetryServer : public QObject
 {
@@ -67,6 +92,18 @@ public:
      */
     bool sendToClient(quint64 clientId, const QString &message);
 
+    /** @brief Assigns a server-side filter to an active @p clientId (clears if inactive). */
+    void setClientFilter(quint64 clientId, const ClientFilter &filter);
+    /** @brief Removes any server-side filter associated with @p clientId. */
+    void clearClientFilter(quint64 clientId);
+    /** @brief Returns the active filter for @p clientId (default-constructed if unrestricted). */
+    [[nodiscard]] ClientFilter clientFilter(quint64 clientId) const;
+    /** @brief Returns true if @p connectionPacket passes @p filter process constraints. */
+    [[nodiscard]] static bool matchesConnectionFilter(const QJsonObject &connectionPacket,
+                                                      const ClientFilter &filter);
+
+    /** @brief Returns all currently tracked WebSocket and Unix Domain Socket client IDs. */
+    [[nodiscard]] QList<quint64> clientIds() const;
     /** @brief Returns the configured TCP listen port. */
     [[nodiscard]] quint16 port() const { return m_port; }
     /** @brief Returns true when the local Unix Domain Socket listener is active. */
@@ -86,6 +123,8 @@ signals:
     void clientSessionOpened(quint64 clientId, const QString &peerAddress);
     void clientDisconnected(const QString &peerAddress);
     void messageReceived(const QString &peerAddress, const QString &message);
+    /** @brief Emitted with @p clientId when an inbound text frame or NDJSON line arrives. */
+    void clientMessageReceived(quint64 clientId, const QString &peerAddress, const QString &message);
 
 private slots:
     void onNewConnection();
@@ -106,4 +145,5 @@ private:
     QHash<quint64, QWebSocket *> m_clients;         ///< WebSocket clients keyed by opaque clientId.
     QHash<quint64, QLocalSocket *> m_localClients;  ///< Unix socket clients keyed by opaque clientId.
     QHash<quint64, QByteArray> m_localReadBuffers;  ///< Per-client NDJSON line assembly buffers.
+    QHash<quint64, ClientFilter> m_clientFilters;   ///< Per-client server-side filter descriptors.
 };
