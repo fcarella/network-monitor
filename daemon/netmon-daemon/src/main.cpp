@@ -3,9 +3,9 @@
  * @brief Entry point wiring CLI configuration, GeoResolver, HostOriginResolver, TelemetryServer,
  *        ConnectionMonitor, active-socket replay, systemd readiness/watchdog, and SIGINT/SIGTERM shutdown.
  *
- * Emits WebSocket JSON frames of type @c host_info, @c connection_open, @c traffic_update,
- * @c connection_close, and @c heartbeat. All timers and callbacks run on the single
- * @c QCoreApplication event loop.
+ * Emits WebSocket and Unix Domain Socket JSON frames of type @c host_info, @c connection_open,
+ * @c traffic_update, @c connection_close, and @c heartbeat. All timers and callbacks run on
+ * the single @c QCoreApplication event loop.
  */
 #include <QCommandLineOption>
 #include <QCommandLineParser>
@@ -90,11 +90,11 @@ int main(int argc, char *argv[])
 
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("netmon-daemon-fc"));
-    app.setApplicationVersion(QStringLiteral("0.5.0"));
+    app.setApplicationVersion(QStringLiteral("0.6.0"));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(
-        QStringLiteral("Dual-stack Linux TCP socket and GeoIP telemetry WebSocket daemon.")
+        QStringLiteral("Dual-stack Linux TCP socket and GeoIP telemetry WebSocket + Unix socket daemon.")
     );
     parser.addHelpOption();
     parser.addVersionOption();
@@ -111,6 +111,12 @@ int main(int argc, char *argv[])
         QStringLiteral("ms"),
         QStringLiteral("1000")
     );
+    const QCommandLineOption socketOpt(
+        {QStringLiteral("s"), QStringLiteral("socket")},
+        QStringLiteral("Unix Domain Socket path for local CLI tools (\"none\" to disable)."),
+        QStringLiteral("path"),
+        QStringLiteral("/run/netmon/netmon.sock")
+    );
     const QCommandLineOption cityDbOpt(
         QStringLiteral("city-db"),
         QStringLiteral("Filesystem path to MaxMind GeoLite2-City.mmdb."),
@@ -126,6 +132,7 @@ int main(int argc, char *argv[])
 
     parser.addOption(portOpt);
     parser.addOption(intervalOpt);
+    parser.addOption(socketOpt);
     parser.addOption(cityDbOpt);
     parser.addOption(asnDbOpt);
     parser.process(app);
@@ -146,6 +153,10 @@ int main(int argc, char *argv[])
     }
 
     const quint16 wsPort = static_cast<quint16>(parsedPort);
+    QString socketPath = parser.value(socketOpt).trimmed();
+    if (socketPath.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0) {
+        socketPath.clear();
+    }
     const QString cityDbPath = parser.value(cityDbOpt);
     const QString asnDbPath = parser.value(asnDbOpt);
 
@@ -166,8 +177,8 @@ int main(int argc, char *argv[])
         qWarning() << "Warning: GeoIP ASN database unavailable. Org tags will be empty.";
     }
 
-    // 2. Start WebSocket Telemetry Server (bind failure is fatal)
-    TelemetryServer server(wsPort, &app);
+    // 2. Start Telemetry Server (WebSocket bind failure is fatal; Unix socket warns on unprivileged runs)
+    TelemetryServer server(wsPort, socketPath, &app);
     if (!server.start()) {
         qCritical() << "Fatal: Could not start TelemetryServer on port" << wsPort;
         return 1;
@@ -211,7 +222,7 @@ int main(int argc, char *argv[])
         server.broadcast(buildHostInfoPacket(origin));
     });
 
-    // Unicast host origin and all currently active sockets to newly connected clients.
+    // Unicast host origin and all currently active sockets to newly connected WebSocket or Unix clients.
     QObject::connect(&server, &TelemetryServer::clientSessionOpened,
                      [&server, &hostResolver, &activePackets, &buildHostInfoPacket](quint64 clientId, const QString &) {
         const HostOriginInfo &origin = hostResolver.currentOrigin();
@@ -340,7 +351,7 @@ int main(int argc, char *argv[])
         server.broadcast(packet);
     });
 
-    // 5. Periodic heartbeat (suppressed when no WebSocket clients are attached)
+    // 5. Periodic heartbeat (suppressed when no WebSocket or Unix socket clients are attached)
     QTimer heartbeatTimer;
     QObject::connect(&heartbeatTimer, &QTimer::timeout, [&server]() {
         if (server.clientCount() > 0) {
@@ -391,8 +402,10 @@ int main(int argc, char *argv[])
     hostResolver.start();
     monitor.start();
 
-    // Signal readiness to systemd after listeners and monitors are active.
-    SystemdNotifier::notifyReady(QStringLiteral("Listening on ws://0.0.0.0:%1").arg(wsPort));
+    const QString readyDetail = server.isLocalListening()
+        ? QStringLiteral("Listening on ws://0.0.0.0:%1 and unix://%2").arg(wsPort).arg(socketPath)
+        : QStringLiteral("Listening on ws://0.0.0.0:%1").arg(wsPort);
+    SystemdNotifier::notifyReady(readyDetail);
 
     return app.exec();
 }

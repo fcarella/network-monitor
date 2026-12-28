@@ -49,7 +49,30 @@ target_link_libraries(netmon-daemon-fc PRIVATE
     netmon-core
 )
 
-install(TARGETS netmon-daemon-fc
+# Shared CLI telemetry model reused by netmon-cli and CTest
+add_library(netmon-cli-core STATIC
+    src/cli/CliTelemetryModel.h
+    src/cli/CliTelemetryModel.cpp
+)
+
+target_link_libraries(netmon-cli-core PUBLIC
+    Qt6::Core
+)
+
+target_include_directories(netmon-cli-core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cli
+)
+
+add_executable(netmon-cli
+    src/cli/main.cpp
+)
+
+target_link_libraries(netmon-cli PRIVATE
+    netmon-cli-core
+    Qt6::Network
+)
+
+install(TARGETS netmon-daemon-fc netmon-cli
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
@@ -71,6 +94,15 @@ if(BUILD_TESTING)
         Qt6::Test
     )
     add_test(NAME GeoAndServerTest COMMAND test_geo_and_server)
+
+    add_executable(test_cli_model
+        tests/TestCliModel.cpp
+    )
+    target_link_libraries(test_cli_model PRIVATE
+        netmon-cli-core
+        Qt6::Test
+    )
+    add_test(NAME CliModelTest COMMAND test_cli_model)
 endif()
 
 # Keep compile_commands.json symlinked in root so language servers never break

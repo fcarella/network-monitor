@@ -1,6 +1,6 @@
 # Network Monitor — AI Architecture Guide
 
-Monorepo combining a headless **C++20 / Qt6 daemon** (`daemon/netmon-daemon/`) and a **React 19 + TypeScript + `globe.gl`/Three.js SPA** (`web/`). Targets Fedora 44+ Linux only.
+Monorepo combining a headless **C++20 / Qt6 daemon** (`daemon/netmon-daemon/`), a local **Unix Domain Socket CLI (`netmon-cli`)**, and a **React 19 + TypeScript + `globe.gl`/Three.js SPA** (`web/`). Targets Fedora 44+ Linux only.
 
 ## 1. Module & Data Flow
 
@@ -8,7 +8,8 @@ Monorepo combining a headless **C++20 / Qt6 daemon** (`daemon/netmon-daemon/`) a
 
     main.cpp
      ├── GeoResolver          (RAII mmap wrapper: GeoLite2-City.mmdb + GeoLite2-ASN.mmdb)
-     ├── TelemetryServer      (QWebSocketServer NonSecureMode on ws://0.0.0.0:8080)
+     ├── TelemetryServer      (QWebSocketServer NonSecureMode on ws://0.0.0.0:8080
+     │                         + QLocalServer NDJSON on unix:///run/netmon/netmon.sock)
      ├── HostOriginResolver   (60s HTTPS GET https://ipinfo.io/json -> GeoResolver fallback)
      │    └── hostOriginUpdated ──► TelemetryServer::broadcast(host_info)
      ├── ConnectionMonitor    (1000ms timer: NETLINK_SOCK_DIAG + tcp_info; /proc fallback)
@@ -17,7 +18,14 @@ Monorepo combining a headless **C++20 / Qt6 daemon** (`daemon/netmon-daemon/`) a
      │    └── connectionClosed           ──► broadcast(connection_close)
      └── QTimer heartbeat     (5000ms; suppressed when clientCount() == 0) ──► broadcast(heartbeat)
 
-- **Daemon I/O:** Linux Netlink `NETLINK_SOCK_DIAG` (`AF_INET` + `AF_INET6`, `IPPROTO_TCP`, `INET_DIAG_INFO`); fallback `/proc/net/tcp` + `/proc/net/tcp6`; process attribution via POSIX `::opendir`/`::readdir`/`::readlinkat` on `/proc/<pid>/fd/*`, `/proc/<pid>/comm`, `/proc/<pid>/cmdline`, `/proc/<pid>/environ` (`FLATPAK_ID=`); HTTPS egress lookup (`ipinfo.io/json`); local MaxMind `.mmdb` mmap files. No disk persistence.
+    cli/main.cpp (netmon-cli)
+     └── CliTelemetryModel    (QLocalSocket client -> /run/netmon/netmon.sock)
+          ├── top             (live ANSI dashboard: host, Top Processes, active sockets)
+          ├── tail            (live stream of connection_open / close / --json lines)
+          ├── snapshot        (pre-aggregated TelemetryAiSnapshot JSON to stdout)
+          └── status          (single-line Waybar / tmux / i3 readout)
+
+- **Daemon I/O:** Linux Netlink `NETLINK_SOCK_DIAG` (`AF_INET` + `AF_INET6`, `IPPROTO_TCP`, `INET_DIAG_INFO`); fallback `/proc/net/tcp` + `/proc/net/tcp6`; process attribution via POSIX `::opendir`/`::readdir`/`::readlinkat` on `/proc/<pid>/fd/*`, `/proc/<pid>/comm`, `/proc/<pid>/cmdline`, `/proc/<pid>/environ` (`FLATPAK_ID=`); HTTPS egress lookup (`ipinfo.io/json`); local MaxMind `.mmdb` mmap files; `QLocalServer` Unix socket (`/run/netmon/netmon.sock`, `WorldAccessOption`, `RuntimeDirectory=netmon`). No disk persistence.
 - **Process attribution:** Native binaries keep `comm`. Generic runtimes (`node`, `python*`, `java`, `ruby`, `perl`, `bun`, `deno`, `sh`, `bash`, `electron`) resolve via `FLATPAK_ID` suffix, `-jar`/`-m`, `/app/libexec/<app>/`, `node_modules/.bin/<tool>`, or parent dir for generic stems (`server`, `index`, `main`, `app`, `cli`, `run`, `start`, `entry`).
 
 ### Frontend (`web/src/`, Vite SPA)
@@ -41,14 +49,14 @@ Monorepo combining a headless **C++20 / Qt6 daemon** (`daemon/netmon-daemon/`) a
 
 ## 2. Public Interfaces & Protocol Contracts
 
-### WebSocket JSON Frames (Daemon -> Browser, `ws://0.0.0.0:8080`)
-All timestamps are ISO-8601 UTC with ms (`Qt::ISODateWithMs`). Canonical socket key: `<localIp>:<localPort>-><remoteIp>:<remotePort>` with IPv6 bracketed (`[ip]:port`). No inbound WS commands are handled yet (`TelemetryServer::messageReceived` is unused).
+### WebSocket & Unix Domain Socket JSON Frames (`ws://0.0.0.0:8080` & `unix:///run/netmon/netmon.sock`)
+WebSocket sends text frames; the Unix Domain Socket sends identical compact UTF-8 JSON delimited by `\n` (NDJSON). All timestamps are ISO-8601 UTC with ms (`Qt::ISODateWithMs`). Canonical socket key: `<localIp>:<localPort>-><remoteIp>:<remotePort>` with IPv6 bracketed (`[ip]:port`). Inbound lines/frames emit `TelemetryServer::messageReceived` (no inbound control commands are handled yet).
 
 | `type` | Key fields | Trigger / Notes |
 |---|---|---|
-| `host_info` | `publicIp`, `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `isValid` | On origin change & unicast replayed on `clientConnected` |
+| `host_info` | `publicIp`, `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `isValid` | On origin change & unicast replayed on `clientSessionOpened` |
 | `connection_open` | `key`, `localIp`, `localPort`, `destIp`, `destPort`, `process`, `rawProcess`, `cmdline`, `pid`, `state`, `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `bytesSent`, `bytesReceived` | New `ESTABLISHED`/`SYN_SENT` public TCP socket; `cmdline` capped at 240 chars; active buffer replayed unicast on connect |
-| `traffic_update` | `samples: [{ key, bytesSent, bytesReceived, bytesPerSec }]` | Emitted only when `tcpi_bytes_acked` or `tcpi_bytes_received` advances; suppressed if 0 clients |
+| `traffic_update` | `samples: [{ key, bytesSent, bytesReceived, bytesPerSec }]` | Emitted only when `tcpi_bytes_acked` or `tcpi_bytes_received` advances; suppressed if `clientCount() == 0` |
 | `connection_close` | `key` | Socket absent from latest scan |
 | `heartbeat` | `timestamp` | Every 5000ms while `clientCount() > 0` |
 
@@ -56,7 +64,8 @@ All timestamps are ISO-8601 UTC with ms (`Qt::ISODateWithMs`). Canonical socket 
 - `ConnectionMonitor(int scanIntervalMs = 1000, QObject *parent = nullptr)`: `start()`, `stop()`, statics `normalizeAddress()`, `isPublicRoutable()`, `deriveProcessName()`.
 - `GeoResolver(cityDbPath = "/usr/share/GeoIP/GeoLite2-City.mmdb", asnDbPath = "/usr/share/GeoIP/GeoLite2-ASN.mmdb")`: `isLoaded()`, `isAsnLoaded()`, `lookup(ip) const`. City & ASN degrade independently.
 - `HostOriginResolver(const GeoResolver &, int refreshIntervalMs = 60000, QObject *parent = nullptr)`: `start()`, `stop()`, `refreshNow()`, `currentOrigin()`. Note: `probeEndpoint(int)` is declared in `.h` but unimplemented.
-- `TelemetryServer(quint16 port = 8080, QObject *parent = nullptr)`: `start()`, `stop()`, `broadcast(QJsonObject|QString)`, `port()`, `clientCount()`, `sendToClient()`.
+- `TelemetryServer(quint16 port = 8080, const QString &localSocketPath = QString(), QObject *parent = nullptr)` (+ 2-arg `(port, parent)` overload): `setLocalSocketPath()`, `localSocketPath()`, `isLocalListening()`, `start()`, `stop()`, `broadcast(QJsonObject|QString)`, `port()`, `clientCount()` (WS + local), `webSocketClientCount()`, `localClientCount()`, `sendToClient()`.
+- `CliTelemetryModel` (`src/cli/CliTelemetryModel.h`): `applyMessage()`, `expireStaleRates()`, `sortedSockets()`, `computeTopTalkers()`, `buildAiSnapshot()`, `classifyPort()`, `formatTailLine()`.
 
 ### Key TypeScript Contracts & Controls (`web/src/`)
 - `types/telemetry.ts`: `AppMode` (`'analyze' | 'display'`), `TelemetryMessage` union, `TrackedConnection`, `GlobeArc`, `GlobePoint`, `HostInfoEvent`, `InspectionSelection`, `CameraFocusTarget`.
@@ -72,9 +81,10 @@ All timestamps are ISO-8601 UTC with ms (`Qt::ISODateWithMs`). Canonical socket 
 
 ## 3. Critical Invariants, Ownership, Concurrency & Workarounds
 
-- **Single-threaded daemon (no mutexes):** `TelemetryServer::m_clients`, `ConnectionMonitor::m_activeConnections`, etc., are unguarded; all signals/timers must stay on the `QCoreApplication` thread.
+- **Single-threaded daemon (no mutexes):** `TelemetryServer::m_clients`, `TelemetryServer::m_localClients`, `ConnectionMonitor::m_activeConnections`, etc., are unguarded; all signals/timers must stay on the `QCoreApplication` thread.
 - **Destruction order:** `GeoResolver` must outlive `HostOriginResolver` (declared earlier in `main.cpp`). `GeoResolver` deletes copy/move to prevent double `MMDB_close()`.
-- **Signal teardown:** `TelemetryServer::stop()` calls `client->disconnect()` before `close()`/`deleteLater()` to stop re-entrant mutation of `m_clients`.
+- **Signal teardown:** `TelemetryServer::stop()` moves `m_clients` and `m_localClients` out via `std::exchange` and calls `disconnect()` before `close()`/`abort()`/`deleteLater()` to stop re-entrant mutation. In `netmon-cli`, `socket.isOpen()` guards `drainSocket()` and `socket.blockSignals(true)` precedes `abort()` on `SIGINT`/`SIGTERM`.
+- **Unix socket startup & permissions:** `TelemetryServer::startLocalServer()` probes any existing socket before calling `QLocalServer::removeServer()`, binds with `QLocalServer::WorldAccessOption` so local users can run `netmon-cli` when `netmon-daemon-fc` runs under `DynamicUser=yes`, and logs a non-fatal warning on unprivileged manual runs without `/run/netmon` write access (passing `--socket none` disables it explicitly).
 - **QJsonValue signedness:** Cast `quint32`/`quint64` (`asn`, `bytesSent`, `bytesReceived`) to `qint64` when building `QJsonObject`.
 - **POSIX & kernel workarounds (`ConnectionMonitor.cpp`):**
   - Uses POSIX `::opendir`/`::readdir`/`::readlinkat` for `/proc/<pid>/fd/*`; Qt `QDir::Files`/`symLinkTarget()` mishandle virtual socket symlinks across UIDs.
@@ -96,10 +106,11 @@ All timestamps are ISO-8601 UTC with ms (`Qt::ISODateWithMs`). Canonical socket 
 ### Fedora 44+ Dependencies
 `sudo dnf install qt6-qtbase-devel qt6-qtwebsockets-devel libmaxminddb-devel geolite2-city geolite2-asn cmake ninja-build gcc-c++ ollama`
 
-### Daemon (`daemon/netmon-daemon/`)
+### Daemon & CLI (`daemon/netmon-daemon/`)
 - Build: `cmake -B build -G Ninja && cmake --build build` (`CMakeLists.txt` auto-symlinks `build/compile_commands.json` -> daemon root for `clangd`).
-- Test: `ctest --test-dir build --output-on-failure` (`ConnectionMonitorTest`, `GeoAndServerTest`).
-- Run: `./build/netmon-daemon-fc` or `systemctl enable --now netmon-daemon-fc.service` (binds `0.0.0.0:8080`; check conflicts with `ss -tulpn | grep 8080`). Non-owned PIDs under `/proc/<pid>/fd` silently fail without privileges/capabilities (reports `unknown`).
+- Test: `ctest --test-dir build --output-on-failure` (`ConnectionMonitorTest`, `GeoAndServerTest`, `CliModelTest`).
+- Install & Run: `sudo cmake --install build --prefix /usr/local` installs both `netmon-daemon-fc` and `netmon-cli`; `systemctl enable --now netmon-daemon-fc.service` binds `ws://0.0.0.0:8080` and `unix:///run/netmon/netmon.sock` (`RuntimeDirectory=netmon`). For unprivileged local testing, pass `--socket /tmp/netmon.sock` (or `--socket none`). Check port conflicts with `ss -tulpn | grep 8080`.
+- CLI usage: `netmon-cli status`, `netmon-cli tail`, `netmon-cli top`, `netmon-cli snapshot --pretty | jq .` (respects `--socket` and `$NETMON_SOCKET`).
 
 ### Frontend (`web/`)
 - Dev: `npm run dev` (Vite `^8.4.5`, React `^19.3.1`, TS `~7.1.2`, `globe.gl` `^2.46.2`, `three` `^0.188.0`).

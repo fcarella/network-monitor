@@ -1,8 +1,8 @@
 # Network Monitor — Roadmap
 
-**Last Update:** 2026-12-27 16:44 EST
+**Last Update:** 2026-12-28 06:52 EST
 
-Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on Fedora with a **React + TypeScript + WebGL (`globe.gl`)** frontend.
+Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on Fedora with a **React + TypeScript + WebGL (`globe.gl`)** frontend and a local **C++20 / Qt6 terminal CLI (`netmon-cli`)**.
 
 ---
 
@@ -12,16 +12,17 @@ Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on
 - [x] Fedora dev dependencies (`qt6-qtbase-devel`, `qt6-qtwebsockets-devel`, `libmaxminddb-devel`, `geolite2-city`, `geolite2-asn`, `cmake`, `ninja-build`, `gcc-c++`)
 - [x] CMake + Ninja build pipeline exporting `compile_commands.json` (auto-symlinked to daemon root)
 - [x] VS Code multi-root workspace (`network-monitor.code-workspace`) isolating `daemon/netmon-daemon` and `web`
-- [x] Numbered, reproducible generation scripts in `daemon/netmon-daemon/scripts/` and `web/scripts/`
+- [x] Numbered, reproducible generation scripts in `daemon/netmon-daemon/scripts/`, `web/scripts/`, and `scripts/`
 - [x] AI-friendly Doxygen (`daemon/netmon-daemon/src/`) and JSDoc (`web/src/`) documentation across all source files
-- [x] Comprehensive root `README.md` (Quick Start, UI controls, architecture, CLI/`systemd`, local AI setup, protocol, tests, and troubleshooting)
+- [x] Comprehensive root `README.md` (Quick Start, UI controls, `netmon-cli`, architecture, CLI/`systemd`, local AI setup, protocol, tests, and troubleshooting)
 
 ### Daemon (`daemon/netmon-daemon/`)
-- [x] `TelemetryServer`: non-blocking `QWebSocketServer` on port `8080` broadcasting JSON frames
+- [x] `TelemetryServer`: non-blocking `QWebSocketServer` (`ws://0.0.0.0:8080`) + `QLocalServer` NDJSON IPC (`unix:///run/netmon/netmon.sock`)
 - [x] `ConnectionMonitor`: `/proc/net/tcp` scanner filtering loopback, link-local, multicast, RFC 1918, and CGNAT
 - [x] POSIX `::opendir`/`::readdir`/`::readlinkat` inode-to-PID resolution (immune to Qt `QDir::AllEntries` filtering of `S_IFSOCK` links across UIDs)
 - [x] `GeoResolver`: RAII memory-mapped `libmaxminddb` wrapper loading `GeoLite2-City.mmdb` and `GeoLite2-ASN.mmdb`
-- [x] Live `connection_open` (with `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `process`, `pid`, `state`), `connection_close`, and `heartbeat` events
+- [x] Live `connection_open` (with `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `process`, `pid`, `state`), `traffic_update`, `connection_close`, `host_info`, and `heartbeat` events
+- [x] `netmon-cli`: standalone Unix Domain Socket CLI (`top`, `tail`, `snapshot`, `status`) with `CliTelemetryModel`
 
 ### Frontend (`web/`)
 - [x] Vite + React + TypeScript scaffold with `globe.gl` and `three`
@@ -83,18 +84,18 @@ Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on
 ### Daemon Service Enhancements
 - [x] In-memory active-socket replay buffer unicast to newly connected clients (no empty globe on page open)
 - [ ] Inbound WebSocket control messages for per-client subscriptions/filters — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
-- [ ] Unix Domain Socket (`/run/netmon/netmon.sock`) for local CLI consumers (`top`, `tail`, `snapshot`) — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
+- [x] Unix Domain Socket (`/run/netmon/netmon.sock`) for local CLI consumers (`top`, `tail`, `snapshot`, `status`) — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
 - [x] Graceful shutdown via POSIX `SIGINT`/`SIGTERM` handling
-- [x] Configurable port, scan interval, and DB paths via CLI flags (`--port`, `--interval`, `--city-db`, `--asn-db`) and `/etc/sysconfig/netmon-daemon-fc`
+- [x] Configurable port, scan interval, socket path, and DB paths via CLI flags (`--port`, `--interval`, `--socket`, `--city-db`, `--asn-db`) and `/etc/sysconfig/netmon-daemon-fc`
 
 ---
 
 ## Phase 3 — Production Hardening & LAN-Wide Visibility
 
 ### Linux / Fedora Packaging
-- [x] `systemd` unit (`netmon-daemon-fc.service`: `Type=notify`, `$NOTIFY_SOCKET` `sd_notify`, `WatchdogSec=30s`, `DynamicUser=yes`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, `AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH`)
+- [x] `systemd` unit (`netmon-daemon-fc.service`: `Type=notify`, `$NOTIFY_SOCKET` `sd_notify`, `WatchdogSec=30s`, `RuntimeDirectory=netmon`, `DynamicUser=yes`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, `AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH`)
 - [ ] Optional TLS (`wss://`) and static asset serving for remote LAN viewing
-- [x] Unit tests: CTest (daemon parser/filter/GeoIP tests) and Vitest (23 tests across 3 suites: trunking/decay, triage/ports/mute/beaconing, and Ollama streaming client)
+- [x] Unit tests: CTest (`ConnectionMonitorTest`, `GeoAndServerTest`, `CliModelTest`) and Vitest (23 tests across 3 suites: trunking/decay, triage/ports/mute/beaconing, and Ollama streaming client)
 
 ### Whole-Network / Gateway Monitoring (Chromecast, TVs, IoT)
 - [ ] Support router/gateway ingestion (`nf_conntrack` on Linux router, NetFlow/IPFIX/sFlow, or SPAN/mirrored port)

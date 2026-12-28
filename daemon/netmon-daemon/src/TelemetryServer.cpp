@@ -5,24 +5,47 @@
 #include "TelemetryServer.h"
 
 #include <QDebug>
+#include <QDir>
+#include <QFileInfo>
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QVariant>
 #include <utility>
 
 TelemetryServer::TelemetryServer(quint16 port, QObject *parent)
+    : TelemetryServer(port, QString(), parent)
+{
+}
+
+TelemetryServer::TelemetryServer(quint16 port, const QString &localSocketPath, QObject *parent)
     : QObject(parent),
       m_port(port),
+      m_localSocketPath(localSocketPath.trimmed()),
       m_server(std::make_unique<QWebSocketServer>(
           QStringLiteral("Netmon Telemetry Server"),
           QWebSocketServer::NonSecureMode,
-          this))
+          this)),
+      m_localServer(std::make_unique<QLocalServer>(this))
 {
+    connect(m_server.get(), &QWebSocketServer::newConnection,
+            this, &TelemetryServer::onNewConnection);
+    connect(m_localServer.get(), &QLocalServer::newConnection,
+            this, &TelemetryServer::onNewLocalConnection);
 }
 
 TelemetryServer::~TelemetryServer()
 {
     stop();
+}
+
+void TelemetryServer::setLocalSocketPath(const QString &path)
+{
+    m_localSocketPath = path.trimmed();
+}
+
+bool TelemetryServer::isLocalListening() const
+{
+    return m_localServer && m_localServer->isListening();
 }
 
 bool TelemetryServer::start()
@@ -33,10 +56,51 @@ bool TelemetryServer::start()
         return false;
     }
 
-    connect(m_server.get(), &QWebSocketServer::newConnection,
-            this, &TelemetryServer::onNewConnection);
-
     qInfo() << "TelemetryServer listening on ws://0.0.0.0:" << m_port;
+
+    if (!m_localSocketPath.isEmpty()) {
+        startLocalServer();
+    }
+
+    return true;
+}
+
+bool TelemetryServer::startLocalServer()
+{
+    if (!m_localServer || m_localSocketPath.isEmpty()) {
+        return false;
+    }
+
+    const QFileInfo sockInfo(m_localSocketPath);
+    QDir parentDir = sockInfo.dir();
+    if (!parentDir.exists() && !parentDir.mkpath(QStringLiteral("."))) {
+        qWarning() << "TelemetryServer could not create Unix socket directory"
+                   << parentDir.absolutePath() << "- continuing with WebSocket only.";
+        return false;
+    }
+
+    // Probe before unlinking so a live daemon socket is not clobbered; stale sockets are removed.
+    if (QFileInfo::exists(m_localSocketPath)) {
+        QLocalSocket probe;
+        probe.connectToServer(m_localSocketPath);
+        if (probe.waitForConnected(150)) {
+            probe.disconnectFromServer();
+            qWarning() << "TelemetryServer Unix socket already in use at" << m_localSocketPath
+                       << "- continuing with WebSocket only.";
+            return false;
+        }
+        QLocalServer::removeServer(m_localSocketPath);
+    }
+
+    m_localServer->setSocketOptions(QLocalServer::WorldAccessOption);
+    if (!m_localServer->listen(m_localSocketPath)) {
+        qWarning() << "TelemetryServer failed to listen on Unix socket" << m_localSocketPath
+                   << ":" << m_localServer->errorString()
+                   << "- continuing with WebSocket only.";
+        return false;
+    }
+
+    qInfo() << "TelemetryServer listening on unix://" << m_localSocketPath;
     return true;
 }
 
@@ -46,7 +110,14 @@ void TelemetryServer::stop()
         m_server->close();
     }
 
-    // Move out before disconnect/close so onClientDisconnected() cannot re-enter and mutate m_clients.
+    if (m_localServer && m_localServer->isListening()) {
+        m_localServer->close();
+        if (!m_localSocketPath.isEmpty()) {
+            QLocalServer::removeServer(m_localSocketPath);
+        }
+    }
+
+    // Move out before disconnect/close so disconnect handlers cannot re-enter and mutate maps.
     const auto clients = std::exchange(m_clients, {});
     for (QWebSocket *client : clients) {
         if (client) {
@@ -55,12 +126,22 @@ void TelemetryServer::stop()
             client->deleteLater();
         }
     }
+
+    m_localReadBuffers.clear();
+    const auto localClients = std::exchange(m_localClients, {});
+    for (QLocalSocket *localClient : localClients) {
+        if (localClient) {
+            localClient->disconnect();
+            localClient->abort();
+            localClient->deleteLater();
+        }
+    }
 }
 
 void TelemetryServer::broadcast(const QJsonObject &payload)
 {
-    // Avoid JSON serialization work when no frontend clients are connected.
-    if (m_clients.isEmpty()) {
+    // Avoid JSON serialization work when no WebSocket or Unix socket clients are connected.
+    if (m_clients.isEmpty() && m_localClients.isEmpty()) {
         return;
     }
 
@@ -77,29 +158,53 @@ void TelemetryServer::broadcast(const QString &message)
             client->sendTextMessage(message);
         }
     }
+
+    if (!m_localClients.isEmpty()) {
+        QByteArray linePayload = message.toUtf8();
+        if (!linePayload.endsWith('\n')) {
+            linePayload.append('\n');
+        }
+        for (QLocalSocket *localClient : std::as_const(m_localClients)) {
+            if (localClient && localClient->state() == QLocalSocket::ConnectedState) {
+                localClient->write(linePayload);
+            }
+        }
+    }
 }
 
 bool TelemetryServer::sendToClient(quint64 clientId, const QJsonObject &payload)
 {
-    QWebSocket *client = m_clients.value(clientId, nullptr);
-    if (!client || !client->isValid()) {
+    if (!m_clients.contains(clientId) && !m_localClients.contains(clientId)) {
         return false;
     }
 
     const QByteArray data = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    client->sendTextMessage(QString::fromUtf8(data));
-    return true;
+    return sendToClient(clientId, QString::fromUtf8(data));
 }
 
 bool TelemetryServer::sendToClient(quint64 clientId, const QString &message)
 {
-    QWebSocket *client = m_clients.value(clientId, nullptr);
-    if (!client || !client->isValid()) {
-        return false;
+    if (QWebSocket *client = m_clients.value(clientId, nullptr)) {
+        if (!client->isValid()) {
+            return false;
+        }
+        client->sendTextMessage(message);
+        return true;
     }
 
-    client->sendTextMessage(message);
-    return true;
+    if (QLocalSocket *localClient = m_localClients.value(clientId, nullptr)) {
+        if (localClient->state() != QLocalSocket::ConnectedState) {
+            return false;
+        }
+        QByteArray linePayload = message.toUtf8();
+        if (!linePayload.endsWith('\n')) {
+            linePayload.append('\n');
+        }
+        localClient->write(linePayload);
+        return true;
+    }
+
+    return false;
 }
 
 void TelemetryServer::onNewConnection()
@@ -123,7 +228,7 @@ void TelemetryServer::onNewConnection()
 
     qInfo() << "Client" << clientId << "connected from"
             << QStringLiteral("%1:%2").arg(peerAddr).arg(peerPort)
-            << "| Total clients:" << m_clients.size();
+            << "| Total clients:" << clientCount();
 
     emit clientConnected(peerAddr);
     emit clientSessionOpened(clientId, peerAddr);
@@ -155,7 +260,92 @@ void TelemetryServer::onClientDisconnected()
     clientSocket->deleteLater();
 
     qInfo() << "Client" << clientId << "disconnected:" << peerAddr
-            << "| Remaining clients:" << m_clients.size();
+            << "| Remaining clients:" << clientCount();
+
+    emit clientDisconnected(peerAddr);
+}
+
+void TelemetryServer::onNewLocalConnection()
+{
+    while (m_localServer && m_localServer->hasPendingConnections()) {
+        QLocalSocket *localSocket = m_localServer->nextPendingConnection();
+        if (!localSocket) {
+            continue;
+        }
+
+        const quint64 clientId = m_nextClientId++;
+        const QString peerAddr = QStringLiteral("unix:%1").arg(clientId);
+
+        localSocket->setProperty("netmonClientId", QVariant::fromValue(clientId));
+        m_localClients.insert(clientId, localSocket);
+
+        connect(localSocket, &QLocalSocket::readyRead,
+                this, &TelemetryServer::onLocalReadyRead);
+        connect(localSocket, &QLocalSocket::disconnected,
+                this, &TelemetryServer::onLocalClientDisconnected);
+
+        qInfo() << "Local client" << clientId << "connected on" << m_localSocketPath
+                << "| Total clients:" << clientCount();
+
+        emit clientConnected(peerAddr);
+        emit clientSessionOpened(clientId, peerAddr);
+    }
+}
+
+void TelemetryServer::onLocalReadyRead()
+{
+    auto *localSocket = qobject_cast<QLocalSocket *>(sender());
+    if (!localSocket) {
+        return;
+    }
+
+    const quint64 clientId = localSocket->property("netmonClientId").toULongLong();
+    if (clientId == 0) {
+        return;
+    }
+
+    QByteArray &buffer = m_localReadBuffers[clientId];
+    buffer.append(localSocket->readAll());
+
+    constexpr qsizetype kMaxLineBytes = 64 * 1024;
+    if (buffer.size() > kMaxLineBytes && !buffer.contains('\n')) {
+        qWarning() << "Dropping oversized unterminated message from local client" << clientId;
+        buffer.clear();
+        localSocket->disconnectFromServer();
+        return;
+    }
+
+    qsizetype newlineIdx = -1;
+    while ((newlineIdx = buffer.indexOf('\n')) != -1) {
+        const QByteArray line = buffer.left(newlineIdx).trimmed();
+        buffer.remove(0, newlineIdx + 1);
+        if (!line.isEmpty()) {
+            const QString peerAddr = QStringLiteral("unix:%1").arg(clientId);
+            const QString msg = QString::fromUtf8(line);
+            qDebug() << "Message from" << peerAddr << ":" << msg;
+            emit messageReceived(peerAddr, msg);
+        }
+    }
+}
+
+void TelemetryServer::onLocalClientDisconnected()
+{
+    auto *localSocket = qobject_cast<QLocalSocket *>(sender());
+    if (!localSocket) {
+        return;
+    }
+
+    const quint64 clientId = localSocket->property("netmonClientId").toULongLong();
+    const QString peerAddr = QStringLiteral("unix:%1").arg(clientId);
+
+    if (clientId != 0) {
+        m_localClients.remove(clientId);
+        m_localReadBuffers.remove(clientId);
+    }
+    localSocket->deleteLater();
+
+    qInfo() << "Local client" << clientId << "disconnected"
+            << "| Remaining clients:" << clientCount();
 
     emit clientDisconnected(peerAddr);
 }

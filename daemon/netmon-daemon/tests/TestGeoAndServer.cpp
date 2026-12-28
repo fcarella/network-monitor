@@ -1,16 +1,19 @@
 /**
  * @file TestGeoAndServer.cpp
  * @brief QtTest unit suite covering GeoResolver graceful degradation / system DB lookup
- *        and TelemetryServer unicast/broadcast WebSocket session behavior.
+ *        and TelemetryServer unicast/broadcast WebSocket + Unix Domain Socket behavior.
  */
 #include <QAbstractSocket>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
+#include <QLocalSocket>
 #include <QObject>
+#include <QSignalSpy>
 #include <QStringList>
 #include <QTcpServer>
+#include <QTemporaryDir>
 #include <QUrl>
 #include <QWebSocket>
 #include <QtTest>
@@ -41,6 +44,7 @@ private slots:
     void testGeoResolverMissingDatabases();
     void testGeoResolverSystemDatabasesIfPresent();
     void testTelemetryServerUnicastAndBroadcast();
+    void testTelemetryServerUnixSocketUnicastAndBroadcast();
 };
 
 void GeoAndServerTest::testGeoResolverMissingDatabases()
@@ -86,6 +90,7 @@ void GeoAndServerTest::testTelemetryServerUnicastAndBroadcast()
 
     TelemetryServer server(testPort);
     QVERIFY(server.start());
+    QVERIFY(!server.isLocalListening());
     QCOMPARE(server.clientCount(), 0);
 
     QList<quint64> openedIds;
@@ -137,6 +142,89 @@ void GeoAndServerTest::testTelemetryServerUnicastAndBroadcast()
     QCOMPARE(server.clientCount(), 0);
     QTRY_COMPARE(client1.state(), QAbstractSocket::UnconnectedState);
     QTRY_COMPARE(client2.state(), QAbstractSocket::UnconnectedState);
+}
+
+void GeoAndServerTest::testTelemetryServerUnixSocketUnicastAndBroadcast()
+{
+    const quint16 testPort = allocateEphemeralPort();
+    QVERIFY(testPort != 0);
+
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString sockPath = tempDir.filePath(QStringLiteral("netmon.sock"));
+
+    TelemetryServer server(testPort, sockPath);
+    QVERIFY(server.start());
+    QVERIFY(server.isLocalListening());
+    QCOMPARE(server.clientCount(), 0);
+
+    QList<quint64> openedIds;
+    QObject::connect(&server, &TelemetryServer::clientSessionOpened,
+                     [&openedIds](quint64 id, const QString &) { openedIds.append(id); });
+
+    QSignalSpy msgSpy(&server, &TelemetryServer::messageReceived);
+
+    QLocalSocket localClient;
+    QByteArray localBuffer;
+    QStringList localLines;
+    QObject::connect(&localClient, &QLocalSocket::readyRead, [&localClient, &localBuffer, &localLines]() {
+        localBuffer.append(localClient.readAll());
+        qsizetype idx = -1;
+        while ((idx = localBuffer.indexOf('\n')) != -1) {
+            const QByteArray line = localBuffer.left(idx).trimmed();
+            localBuffer.remove(0, idx + 1);
+            if (!line.isEmpty()) {
+                localLines.append(QString::fromUtf8(line));
+            }
+        }
+    });
+
+    QWebSocket wsClient;
+    QStringList wsMessages;
+    QObject::connect(&wsClient, &QWebSocket::textMessageReceived,
+                     [&wsMessages](const QString &msg) { wsMessages.append(msg); });
+
+    localClient.connectToServer(sockPath);
+    QTRY_COMPARE(openedIds.size(), 1);
+    QCOMPARE(server.localClientCount(), 1);
+    QCOMPARE(server.clientCount(), 1);
+
+    wsClient.open(QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(testPort)));
+    QTRY_COMPARE(openedIds.size(), 2);
+    QCOMPARE(server.webSocketClientCount(), 1);
+    QCOMPARE(server.clientCount(), 2);
+
+    // Unicast to the Unix socket client only.
+    QJsonObject unicastPayload;
+    unicastPayload[QStringLiteral("type")] = QStringLiteral("host_info");
+    unicastPayload[QStringLiteral("tag")] = QStringLiteral("only-local");
+    QVERIFY(server.sendToClient(openedIds[0], unicastPayload));
+
+    QTRY_COMPARE(localLines.size(), 1);
+    QTest::qWait(50);
+    QCOMPARE(wsMessages.size(), 0);
+
+    const QJsonObject parsedLocal = QJsonDocument::fromJson(localLines[0].toUtf8()).object();
+    QCOMPARE(parsedLocal.value(QStringLiteral("tag")).toString(), QStringLiteral("only-local"));
+
+    // Broadcast reaches both Unix socket and WebSocket clients.
+    QJsonObject broadcastPayload;
+    broadcastPayload[QStringLiteral("type")] = QStringLiteral("heartbeat");
+    server.broadcast(broadcastPayload);
+
+    QTRY_COMPARE(localLines.size(), 2);
+    QTRY_COMPARE(wsMessages.size(), 1);
+
+    // Inbound NDJSON line from local client triggers messageReceived.
+    localClient.write(QByteArrayLiteral("{\"cmd\":\"ping\"}\n"));
+    localClient.flush();
+    QTRY_COMPARE(msgSpy.count(), 1);
+    QCOMPARE(msgSpy.at(0).at(1).toString(), QStringLiteral("{\"cmd\":\"ping\"}"));
+
+    server.stop();
+    QCOMPARE(server.clientCount(), 0);
+    QVERIFY(!server.isLocalListening());
+    QVERIFY(!QFileInfo::exists(sockPath));
 }
 
 QTEST_MAIN(GeoAndServerTest)

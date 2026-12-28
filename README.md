@@ -1,6 +1,6 @@
 # Network Monitor
 
-**Network Monitor** is a dual-mode real-time network telemetry visualizer for **Fedora 44+ Linux**. It pairs a headless C++20 / Qt6 daemon (`netmon-daemon-fc`)—capturing live dual-stack TCP sockets, kernel `tcp_info` throughput, process command lines, and MaxMind GeoIP/ASN metadata—with a React + TypeScript + WebGL (`globe.gl` / Three.js) Cyber-NOC frontend and optional local AI triage via **Ollama**.
+**Network Monitor** is a dual-mode real-time network telemetry visualizer and CLI suite for **Fedora 44+ Linux**. It pairs a headless C++20 / Qt6 daemon (`netmon-daemon-fc`)—capturing live dual-stack TCP sockets, kernel `tcp_info` throughput, process command lines, and MaxMind GeoIP/ASN metadata—with a local Unix Domain Socket CLI (`netmon-cli`), a React + TypeScript + WebGL (`globe.gl` / Three.js) Cyber-NOC frontend, and optional local AI triage via **Ollama**.
 
 ![Network Monitor 3D Globe](./netmon-daemon.png)
 
@@ -24,7 +24,7 @@ sudo dnf install -y \
   npm
 ```
 
-### 2. Build, Install & Start the Daemon (`netmon-daemon-fc`)
+### 2. Build, Install & Start the Daemon (`netmon-daemon-fc` & `netmon-cli`)
 
 ```bash
 cd daemon/netmon-daemon
@@ -36,7 +36,7 @@ cmake --build build
 
 ```bash
 sudo cmake --install build --prefix /usr/local
-sudo restorecon -v /usr/local/bin/netmon-daemon-fc
+sudo restorecon -v /usr/local/bin/netmon-daemon-fc /usr/local/bin/netmon-cli
 sudo install -m 0644 systemd/netmon-daemon-fc.service /etc/systemd/system/netmon-daemon-fc.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now netmon-daemon-fc.service
@@ -52,12 +52,30 @@ journalctl -u netmon-daemon-fc.service -n 20 --no-pager
 **Option B — Run directly in a terminal (for local testing):**
 
 ```bash
-./build/netmon-daemon-fc
+./build/netmon-daemon-fc --socket /tmp/netmon.sock
 ```
 
-*(Note: running unprivileged without `systemd` capabilities only attributes processes owned by your user; other users' PIDs appear as `unknown`.)*
+*(Note: running unprivileged without `systemd` capabilities only attributes processes owned by your user; other users' PIDs appear as `unknown`, and `/run/netmon/netmon.sock` requires `systemd` or a writable `--socket` path.)*
 
-### 3. Start the Web UI
+### 3. Use the Terminal CLI (`netmon-cli`)
+
+Once `netmon-daemon-fc.service` is running, `netmon-cli` connects to `/run/netmon/netmon.sock` (override via `--socket <path>` or `NETMON_SOCKET`):
+
+```bash
+# One-line status readout (great for Waybar / tmux / i3 bars)
+netmon-cli status
+
+# Stream live outbound socket opens (supports --process <name>, --closes, --json)
+netmon-cli tail
+
+# Live interactive terminal dashboard (processes, sockets, rates, ASNs)
+netmon-cli top
+
+# Export the pre-aggregated TelemetryAiSnapshot JSON (pipeable to jq)
+netmon-cli snapshot --pretty | jq .
+```
+
+### 4. Start the Web UI
 
 ```bash
 cd web
@@ -69,7 +87,7 @@ Open **`http://localhost:5173`** in your browser:
 - **Analyze Mode (default):** `http://localhost:5173`
 - **Display / Kiosk Mode:** `http://localhost:5173/?mode=display`
 
-### 4. Optional: Local AI Telemetry Triage (Ollama)
+### 5. Optional: Local AI Telemetry Triage (Ollama)
 
 For privacy-preserving on-device triage (`AI ANALYST` in `SUMMARY` and `EXPLAIN` on individual socket cards), install Fedora's native Ollama package and pull a compact CPU-friendly model (e.g., `qwen3:1.7b`, ~1.4 GB):
 
@@ -161,21 +179,23 @@ netmon-daemon-fc (C++20 / Qt6 single-threaded event loop)
    ├── HostOriginResolver  (60s ipinfo.io/json exit probe -> GeoResolver fallback)
    ├── ConnectionMonitor   (IPv4/IPv6 Netlink + /proc fallback + ::opendir/::readlinkat)
    ├── SystemdNotifier     (POSIX $NOTIFY_SOCKET: READY=1, WATCHDOG=1, STOPPING=1)
-   └── TelemetryServer     (ws://0.0.0.0:8080 + unicast active-socket replay)
+   └── TelemetryServer     (ws://0.0.0.0:8080 + unix:///run/netmon/netmon.sock + replay)
    │
-   ▼ WebSocket JSON
-React 19 + TypeScript SPA (web/)
-   ├── useNetworkTelemetry (reconnect, 3s decay, 2.5s rate expiry, trunking, solo/mute, freeze buffer)
-   ├── NetworkGlobe        (globe.gl + custom Three.js tilted TubeGeometry arcs & Display sweep)
-   ├── TelemetryOverlay    (TelemetryHeader, TelemetryInspectDrawer, TelemetryStreamDock, DisplayPill)
-   └── Local AI Triage     (telemetryModel.ts heuristics + ollamaClient.ts streaming + AiFormattedText)
+   ├──► Unix Domain Socket NDJSON ──► netmon-cli (top | tail | snapshot | status)
+   │
+   └──► WebSocket JSON ──► React 19 + TypeScript SPA (web/)
+         ├── useNetworkTelemetry (reconnect, 3s decay, 2.5s rate expiry, trunking, solo/mute, freeze buffer)
+         ├── NetworkGlobe        (globe.gl + custom Three.js tilted TubeGeometry arcs & Display sweep)
+         ├── TelemetryOverlay    (TelemetryHeader, TelemetryInspectDrawer, TelemetryStreamDock, DisplayPill)
+         └── Local AI Triage     (telemetryModel.ts heuristics + ollamaClient.ts streaming + AiFormattedText)
 ```
 
 ```text
 network-monitor/
-├── daemon/netmon-daemon/       # C++20 / Qt6 daemon & CTest suites
+├── daemon/netmon-daemon/       # C++20 / Qt6 daemon, CLI & CTest suites
 │   ├── src/                    # Daemon implementation & headers
-│   ├── tests/                  # QtTest suites (ConnectionMonitorTest, GeoAndServerTest)
+│   │   └── cli/                # netmon-cli & CliTelemetryModel
+│   ├── tests/                  # QtTest suites (ConnectionMonitorTest, GeoAndServerTest, CliModelTest)
 │   ├── systemd/                # Hardened netmon-daemon-fc.service unit
 │   └── scripts/                # Numbered reproducible build/update scripts
 ├── web/                        # Vite + React + TypeScript + globe.gl SPA
@@ -186,6 +206,7 @@ network-monitor/
 │   │   ├── types/              # telemetry.ts
 │   │   └── utils/              # telemetryModel.ts, telemetryModel.test.ts, telemetryTriage.test.ts, ollamaClient.ts, ollamaClient.test.ts
 │   └── scripts/                # Numbered frontend generation scripts
+├── docs/                       # Architectural RFCs (DAEMON_EVOLUTION.md)
 ├── scripts/                    # Root roadmap & documentation scripts
 ├── ROADMAP.md                  # Project milestones
 ├── AI_ARCHITECTURE.md          # Architectural & invariant reference
@@ -197,14 +218,15 @@ network-monitor/
 
 ## Daemon Configuration & `systemd` Details
 
-### CLI Flags
+### CLI Flags (`netmon-daemon-fc`)
 
 ```text
 netmon-daemon-fc [options]
   -p, --port <port>       WebSocket server listen port (1-65535, default: 8080)
   -i, --interval <ms>     Socket scan interval in ms (100-60000, default: 1000)
-  --city-db <path>        Path to GeoLite2-City.mmdb (default: /usr/share/GeoIP/GeoLite2-City.mmdb)
-  --asn-db <path>         Path to GeoLite2-ASN.mmdb  (default: /usr/share/GeoIP/GeoLite2-ASN.mmdb)
+  -s, --socket <path>     Unix Domain Socket path ("none" to disable, default: /run/netmon/netmon.sock)
+      --city-db <path>    Path to GeoLite2-City.mmdb (default: /usr/share/GeoIP/GeoLite2-City.mmdb)
+      --asn-db <path>     Path to GeoLite2-ASN.mmdb  (default: /usr/share/GeoIP/GeoLite2-ASN.mmdb)
   -h, --help              Show CLI help
   -v, --version           Show version
 ```
@@ -223,7 +245,7 @@ sudo systemctl restart netmon-daemon-fc.service
 
 ### `systemd` Hardening Model
 
-`systemd/netmon-daemon-fc.service` runs as a non-root dynamic UID (`DynamicUser=yes`) with `Type=notify`, `WatchdogSec=30s`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, and scoped ambient capabilities:
+`systemd/netmon-daemon-fc.service` runs as a non-root dynamic UID (`DynamicUser=yes`) with `Type=notify`, `WatchdogSec=30s`, `RuntimeDirectory=netmon` (`/run/netmon`), `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, and scoped ambient capabilities:
 - `CAP_NET_ADMIN` — kernel Netlink diagnostics
 - `CAP_SYS_PTRACE` & `CAP_DAC_READ_SEARCH` — cross-UID `/proc/<pid>/fd`, `cmdline`, and `environ` attribution so desktop apps (`chrome`, `firefox`, Flatpak `stremio`, `code`) resolve without running the daemon as `root`.
 
@@ -238,9 +260,9 @@ sudo firewall-cmd --reload
 
 ---
 
-## WebSocket Telemetry Protocol
+## Telemetry Protocol (WebSocket & Unix Socket NDJSON)
 
-`netmon-daemon-fc` listens on `ws://0.0.0.0:8080` and broadcasts UTC ISO-8601 JSON frames. Canonical socket keys use `<localIp>:<localPort>-><remoteIp>:<remotePort>` with IPv6 bracketed (`[ip]:port`).
+`netmon-daemon-fc` listens on `ws://0.0.0.0:8080` and `unix:///run/netmon/netmon.sock`, emitting UTC ISO-8601 JSON frames (line-delimited with `\n` on the Unix socket). Canonical socket keys use `<localIp>:<localPort>-><remoteIp>:<remotePort>` with IPv6 bracketed (`[ip]:port`).
 
 | Message `type` | Delivery | Purpose |
 |---|---|---|
@@ -265,7 +287,8 @@ ctest --test-dir build --output-on-failure
 
 Suites:
 - `ConnectionMonitorTest`: IPv4/IPv6 normalization, public-route filtering, smart process attribution, `/proc/net/tcp{,6}` fixture parsing, and socket reconciliation signals.
-- `GeoAndServerTest`: MaxMind missing-DB degradation, system `.mmdb` lookup, and `TelemetryServer` unicast/broadcast session lifecycle.
+- `GeoAndServerTest`: MaxMind missing-DB degradation, system `.mmdb` lookup, and `TelemetryServer` unicast/broadcast WebSocket + Unix Domain Socket session lifecycle.
+- `CliModelTest`: `netmon-cli` port classification, tail line formatting, NDJSON ingestion, weighted Top Talkers ranking, and `TelemetryAiSnapshot` generation.
 
 ### Frontend (`Vitest` + `oxlint` + TypeScript)
 
@@ -297,11 +320,12 @@ Fedora's `geolite2-city` and `geolite2-asn` RPM packages update periodically, wh
 ## Troubleshooting
 
 - **Port `8080` already in use:** Check existing listeners with `ss -tulpn | grep 8080`. Stop any manual `./netmon-daemon-fc` process before starting `netmon-daemon-fc.service`, or pass `--port <n>`.
-- **Browser shows `0 B/s` during web browsing:** `ConnectionMonitor` tracks `IPPROTO_TCP` sockets (`NETLINK_SOCK_DIAG`). Persistent idle HTTPS sockets sit at `0 B/s`, and HTTP/3 (QUIC) uses UDP. Verify live TCP throughput with:
+- **`netmon-cli` cannot connect to `/run/netmon/netmon.sock`:** Ensure `netmon-daemon-fc.service` is active (`systemctl status netmon-daemon-fc.service`). If running the daemon manually without `systemd`, start it with `--socket /tmp/netmon.sock` and pass `--socket /tmp/netmon.sock` (or `NETMON_SOCKET=/tmp/netmon.sock`) to `netmon-cli`.
+- **Browser or CLI shows `0 B/s` during web browsing:** `ConnectionMonitor` tracks `IPPROTO_TCP` sockets (`NETLINK_SOCK_DIAG`). Persistent idle HTTPS sockets sit at `0 B/s`, and HTTP/3 (QUIC) uses UDP. Note that `netmon-cli status` defaults to `--wait 300` ms (fast replay snapshot); pass `--wait 1100` to include a full 1s `traffic_update` sample. Verify live TCP throughput with:
   ```bash
   curl -o /dev/null https://speed.cloudflare.com/__down?bytes=25000000
   ```
-- **Unexpected `HOST` location (e.g., VPN exit or Israel):** `HostOriginResolver` probes `https://ipinfo.io/json` every 60s, so `HOST` follows your active VPN exit IP; if `ipinfo.io` fails during startup, it temporarily falls back to a hardcoded IP (`149.88.105.95`) until the next successful 60s probe.
+- **Unexpected `HOST` location (e.g., VPN exit):** `HostOriginResolver` probes `https://ipinfo.io/json` every 60s, so `HOST` follows your active VPN exit IP; if `ipinfo.io` fails during startup, it temporarily falls back to a hardcoded IP (`149.88.105.95`) until the next successful 60s probe.
 - **`AI ANALYST` / `EXPLAIN` cannot reach Ollama:** Verify `systemctl is-active ollama`, confirm `qwen3:1.7b` (or your selected model) is pulled via `ollama list`, and ensure `OLLAMA_ORIGINS` is set for `http://localhost:5173`.
 - **Vite HMR React hook-order error:** Hard-refresh the browser tab with **`Ctrl + Shift + R`** after hook refactors.
 - **Process names show `unknown` when running manually:** Start the `systemd` unit (`netmon-daemon-fc.service`) so `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` are active across UIDs.
