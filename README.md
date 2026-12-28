@@ -1,6 +1,6 @@
 # Network Monitor
 
-**Network Monitor** is a dual-mode real-time network telemetry visualizer for **Fedora 44+ Linux**. It pairs a headless C++20 / Qt6 daemon (`netmon-daemon-fc`)—capturing live dual-stack TCP sockets, kernel `tcp_info` throughput, process command lines, and MaxMind GeoIP/ASN metadata—with a React + TypeScript + WebGL (`globe.gl` / Three.js) frontend.
+**Network Monitor** is a dual-mode real-time network telemetry visualizer for **Fedora 44+ Linux**. It pairs a headless C++20 / Qt6 daemon (`netmon-daemon-fc`)—capturing live dual-stack TCP sockets, kernel `tcp_info` throughput, process command lines, and MaxMind GeoIP/ASN metadata—with a React + TypeScript + WebGL (`globe.gl` / Three.js) Cyber-NOC frontend and optional local AI triage via **Ollama**.
 
 ![Network Monitor 3D Globe](./netmon-daemon.png)
 
@@ -69,6 +69,31 @@ Open **`http://localhost:5173`** in your browser:
 - **Analyze Mode (default):** `http://localhost:5173`
 - **Display / Kiosk Mode:** `http://localhost:5173/?mode=display`
 
+### 4. Optional: Local AI Telemetry Triage (Ollama)
+
+For privacy-preserving on-device triage (`AI ANALYST` in `SUMMARY` and `EXPLAIN` on individual socket cards), install Fedora's native Ollama package and pull a compact CPU-friendly model (e.g., `qwen3:1.7b`, ~1.4 GB):
+
+```bash
+sudo dnf install -y ollama
+sudo systemctl enable --now ollama
+ollama pull qwen3:1.7b
+```
+
+Allow browser requests from the local Vite UI to `127.0.0.1:11434`:
+
+```bash
+sudo systemctl edit ollama
+```
+
+Add these lines, save, and run `sudo systemctl restart ollama`:
+
+```ini
+[Service]
+Environment="OLLAMA_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173"
+```
+
+*(Inference runs strictly on-demand with `think: false`, `num_ctx: 2048`, and `keep_alive: "2m"`. If Ollama is not running, **`COPY PROMPT`** lets you copy a compact JSON snapshot + prompt to any external AI.)*
+
 ---
 
 ## Screenshots & Demo
@@ -77,22 +102,22 @@ Open **`http://localhost:5173`** in your browser:
 ![Network Monitor Demo](./demo.gif)
 
 ### Display Mode (Ambient Kiosk)
-Full-bleed globe with thicker glowing conduits, pulsing rings, hidden city labels, smart pendulum camera sweep, and the minimalist status pill.
+Full-bleed globe with thicker glowing conduits, pulsing rings, hidden city labels, smart pendulum camera sweep, ambient top-right local clock + `[F]` fullscreen toggle, and the minimalist frosted status pill (auto-fades after 4s of inactivity).
 
 ![Display Mode](./display-mode.png)
 
 ### Exploded Tilted 3D Arc Bundles
-Parallel sockets sharing a destination fan out with deterministic lane sorting, stepped altitudes, and height-proportional outward tilt (tallest arc strictly vertical).
+Parallel sockets sharing a destination fan out with deterministic lane sorting, stepped altitudes, height-proportional outward tilt (tallest arc strictly vertical), and surface-clearance guarantees across long transoceanic routes.
 
 ![Exploded Tilted 3D Arcs](./exploded.png)
 
 ### Socket Inspector Drawer & Click-to-Focus
-Click any arc, city dot/label, or stream row to zoom the camera and inspect live sockets (`PID`, `rawProcess`, full `CMDLINE`, ASN/org, sent/received bytes, live rate, and duration).
+Click any arc, city dot/label, stream row, or heuristic anomaly pill to zoom the camera and inspect live sockets (`PID`, `rawProcess`, full `CMDLINE`, ASN/org, sent/received bytes, live rate, duration, port risk tags, and per-socket `EXPLAIN`).
 
 ![Socket Inspector Drawer](./socket-inspector.png)
 
 ### Process Filtering & Thermal Traffic Grading
-Solo-filter by process chip while keeping global traffic-share denominators intact (`<5%` cyan, `5–20%` amber, `>20%` rose/white).
+Solo-filter or mute/hide processes (`👁`) while keeping global traffic-share denominators intact (`<5%` cyan, `5–20%` amber, `>20%` rose/white).
 
 ![Process Filter & Thermal Grading](./process-filter.png)
 
@@ -105,11 +130,16 @@ Solo-filter by process chip while keeping global traffic-share denominators inta
 | **`A`** | Switch to **Analyze Mode** |
 | **`D`** | Switch to **Display Mode** |
 | **`Space`** | Toggle between **Analyze** and **Display** modes |
+| **`F`** | Toggle **Fullscreen** in Display Mode |
 | **`L`** | Collapse / expand the bottom **Live Connection Stream** dock |
-| **`Esc`** | Close the right-side **Socket Inspector** drawer |
-| **`TRUNKED` / `EXPLODED`** | Aggregate parallel sockets per city (~110 m) or fan them out as tilted 3D arcs |
-| **Process Chips** | Solo-filter globe conduits and stream rows by process (e.g. `chrome`, `stremio`, `code`) |
+| **`Esc`** | Close the right-side **Inspector / Summary** drawer |
+| **`TRUNKED` \| `EXPLODED`** | Segmented switch to aggregate parallel sockets per city (~110 m) or fan them out as tilted 3D arcs |
+| **Process Pills + `👁`** | Click a process name to solo-filter; click the eye icon to mute/hide noisy background processes |
+| **`HOST:` Pin Override** | Click `HOST:` in the top bar (or pass `?hostLat=...&hostLng=...&hostCity=...`) to pin your physical city while keeping your active VPN exit visible |
+| **`SUMMARY` & `AI ANALYST`** | Open the Top 5 Processes / Top 5 ASNs panel, 10m rolling beaconing/burst detection, clickable heuristic anomaly flags (`BEACON`, `BURST`, `UPLOAD >2× DOWN`, `UNATTRIBUTED PID`, notable ports like `:6881 [P2P]` / `:8080 [ALT-HTTP]`), expandable `⤢ EXPAND` reader (`380px ↔ 540px`), local Ollama streaming triage (`ANALYZE SNAPSHOT` / `EXPLAIN`), and `COPY` / `COPY PROMPT` buttons |
+| **`PAUSE` / `RESUME`** | Freeze-frame the bottom stream table with a `+N buffered` counter without pausing the live 3D globe |
 | **Click Arc / City / Stream Row** | Open the right-side **Inspector Drawer** (`PID`, `rawProcess`, full `cmdline`, ASN/org, live rate, duration) and zoom the camera (`FOCUS` / `HOST`) |
+| **`RETRY NOW`** | Appears in the inline reconnect banner & offline stream dock when `ws://localhost:8080` is unreachable |
 
 ### Thermal Color Tiers
 
@@ -135,9 +165,10 @@ netmon-daemon-fc (C++20 / Qt6 single-threaded event loop)
    │
    ▼ WebSocket JSON
 React 19 + TypeScript SPA (web/)
-   ├── useNetworkTelemetry (reconnect, 3s decay, 2.5s rate expiry, trunking, filters)
+   ├── useNetworkTelemetry (reconnect, 3s decay, 2.5s rate expiry, trunking, solo/mute, freeze buffer)
    ├── NetworkGlobe        (globe.gl + custom Three.js tilted TubeGeometry arcs & Display sweep)
-   └── TelemetryOverlay    (TelemetryHeader, TelemetryInspectDrawer, TelemetryStreamDock, DisplayPill)
+   ├── TelemetryOverlay    (TelemetryHeader, TelemetryInspectDrawer, TelemetryStreamDock, DisplayPill)
+   └── Local AI Triage     (telemetryModel.ts heuristics + ollamaClient.ts streaming + AiFormattedText)
 ```
 
 ```text
@@ -149,10 +180,11 @@ network-monitor/
 │   └── scripts/                # Numbered reproducible build/update scripts
 ├── web/                        # Vite + React + TypeScript + globe.gl SPA
 │   ├── src/
-│   │   ├── components/         # NetworkGlobe.tsx, TelemetryOverlay.tsx
+│   │   ├── components/         # NetworkGlobe.tsx, TelemetryOverlay.tsx, AiFormattedText.tsx
 │   │   ├── hooks/              # useNetworkTelemetry.ts
+│   │   ├── styles/             # netmon.css (Cyber-NOC design system tokens)
 │   │   ├── types/              # telemetry.ts
-│   │   └── utils/              # telemetryModel.ts & telemetryModel.test.ts
+│   │   └── utils/              # telemetryModel.ts, telemetryModel.test.ts, telemetryTriage.test.ts, ollamaClient.ts, ollamaClient.test.ts
 │   └── scripts/                # Numbered frontend generation scripts
 ├── scripts/                    # Root roadmap & documentation scripts
 ├── ROADMAP.md                  # Project milestones
@@ -269,5 +301,7 @@ Fedora's `geolite2-city` and `geolite2-asn` RPM packages update periodically, wh
   ```bash
   curl -o /dev/null https://speed.cloudflare.com/__down?bytes=25000000
   ```
+- **Unexpected `HOST` location (e.g., VPN exit or Israel):** `HostOriginResolver` probes `https://ipinfo.io/json` every 60s, so `HOST` follows your active VPN exit IP; if `ipinfo.io` fails during startup, it temporarily falls back to a hardcoded IP (`149.88.105.95`) until the next successful 60s probe.
+- **`AI ANALYST` / `EXPLAIN` cannot reach Ollama:** Verify `systemctl is-active ollama`, confirm `qwen3:1.7b` (or your selected model) is pulled via `ollama list`, and ensure `OLLAMA_ORIGINS` is set for `http://localhost:5173`.
 - **Vite HMR React hook-order error:** Hard-refresh the browser tab with **`Ctrl + Shift + R`** after hook refactors.
 - **Process names show `unknown` when running manually:** Start the `systemd` unit (`netmon-daemon-fc.service`) so `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` are active across UIDs.

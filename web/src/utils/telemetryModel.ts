@@ -17,6 +17,10 @@ export const FADE_DURATION_MS = 3000;
 export const TICK_INTERVAL_MS = 80;
 /** Zero out a socket's instantaneous rate after 2.5s without a Netlink delta sample. */
 export const RATE_STALE_MS = 2500;
+/** Rolling retention window for client-side beaconing and burst history. */
+export const HISTORY_WINDOW_MS = 10 * 60 * 1000;
+/** Maximum historical socket open summaries retained in memory. */
+export const MAX_HISTORY_RECORDS = 300;
 
 /** Visual severity tier for highlighted non-standard or elevated-risk egress ports. */
 export type PortSeverity = 'amber' | 'rose';
@@ -48,7 +52,24 @@ export interface TopTalkersSummary {
 }
 
 /** Deterministic heuristic anomaly category surfaced to both the UI and local AI prompt. */
-export type AnomalyKind = 'port' | 'upload-heavy' | 'unattributed' | 'high-share';
+export type AnomalyKind =
+  | 'port'
+  | 'upload-heavy'
+  | 'unattributed'
+  | 'high-share'
+  | 'beaconing'
+  | 'burst';
+
+/** Lightweight socket-open summary retained for 10m beaconing/burst detection. */
+export interface HistoricalConnectionEvent {
+  openedAtMs: number;
+  process: string;
+  destIp: string;
+  destPort: number;
+  asnLabel: string;
+  city: string;
+  country: string;
+}
 
 /** Flagged behavioral or port anomaly computed deterministically before LLM triage. */
 export interface TelemetryAnomaly {
@@ -57,6 +78,7 @@ export interface TelemetryAnomaly {
   severity: PortSeverity;
   label: string;
   detail: string;
+  process?: string;
 }
 
 /** Compact JSON payload (~400-700 tokens) summarizing host telemetry for local LLM triage. */
@@ -102,6 +124,11 @@ export interface TelemetryAiSnapshot {
     cmdline?: string;
   }>;
   recentDestinations: string[];
+  window10m?: {
+    totalOpened: number;
+    uniqueDestinations: number;
+    topRepeatTargets: string[];
+  };
 }
 
 /** Inputs required to derive filtered 3D globe arcs, points, and aggregate rate metrics. */
@@ -371,10 +398,132 @@ export function computeTopTalkers(
  * Builds a deterministic telemetry snapshot and anomaly list sized (~400-700 tokens) for local
  * CPU-bound LLMs (`qwen3:1.7b`) as well as clipboard export.
  */
+/**
+ * Appends a `connection_open` event to the 10-minute rolling history ring and prunes expired
+ * records beyond `HISTORY_WINDOW_MS`.
+ */
+export function appendHistoryEvent(
+  prev: readonly HistoricalConnectionEvent[],
+  evt: ConnectionOpenEvent,
+  nowMs: number
+): HistoricalConnectionEvent[] {
+  const cutoff = nowMs - HISTORY_WINDOW_MS;
+  const entry: HistoricalConnectionEvent = {
+    openedAtMs: nowMs,
+    process: evt.process?.trim() || 'unknown',
+    destIp: evt.destIp,
+    destPort: evt.destPort,
+    asnLabel: formatAsnLabel(evt.asn, evt.org),
+    city: evt.city || 'Unknown',
+    country: evt.country || '??',
+  };
+
+  const kept: HistoricalConnectionEvent[] = [entry];
+  for (const item of prev) {
+    if (kept.length >= MAX_HISTORY_RECORDS) break;
+    if (item.openedAtMs >= cutoff) {
+      kept.push(item);
+    }
+  }
+  return kept;
+}
+
+/**
+ * Analyzes the 10-minute rolling connection history for periodic beaconing (steady inter-arrival
+ * intervals) and high-frequency connection bursts.
+ */
+export function detectBeaconingAndBursts(
+  history: readonly HistoricalConnectionEvent[],
+  nowMs: number
+): {
+  anomalies: TelemetryAnomaly[];
+  totalOpened: number;
+  uniqueDestinations: number;
+  topRepeatTargets: string[];
+} {
+  const cutoff = nowMs - HISTORY_WINDOW_MS;
+  const groups = new Map<string, HistoricalConnectionEvent[]>();
+  const destSet = new Set<string>();
+  let totalOpened = 0;
+
+  for (const item of history) {
+    if (item.openedAtMs < cutoff) continue;
+    totalOpened += 1;
+    const endpoint = `${item.destIp}:${item.destPort}`;
+    destSet.add(endpoint);
+    const groupKey = `${item.process.toLowerCase()}|${endpoint}`;
+    const list = groups.get(groupKey);
+    if (list) {
+      list.push(item);
+    } else {
+      groups.set(groupKey, [item]);
+    }
+  }
+
+  const anomalies: TelemetryAnomaly[] = [];
+  const repeatSummary: Array<{ count: number; text: string }> = [];
+
+  groups.forEach((items, groupKey) => {
+    const first = items[0];
+    const endpoint = `${first.destIp}:${first.destPort}`;
+    if (items.length >= 2) {
+      repeatSummary.push({
+        count: items.length,
+        text: `${first.process} → ${endpoint} (${items.length}×, ${first.asnLabel})`,
+      });
+    }
+
+    if (items.length < 4) return;
+
+    const times = items.map((i) => i.openedAtMs).sort((a, b) => a - b);
+    const deltas: number[] = [];
+    for (let i = 1; i < times.length; i += 1) {
+      deltas.push(times[i] - times[i - 1]);
+    }
+
+    const meanMs = deltas.reduce((s, d) => s + d, 0) / deltas.length;
+    const meanSec = meanMs / 1000;
+    const variance =
+      deltas.reduce((s, d) => s + (d - meanMs) * (d - meanMs), 0) / deltas.length;
+    const cv = meanMs > 0 ? Math.sqrt(variance) / meanMs : 1;
+
+    if (meanSec >= 3 && cv <= 0.35) {
+      anomalies.push({
+        key: `beacon:${groupKey}`,
+        kind: 'beaconing',
+        severity: 'rose',
+        label: `BEACON ~${Math.round(meanSec)}s`,
+        detail: `${first.process} opened ${items.length}× to ${endpoint} (${first.asnLabel}) every ~${Math.round(meanSec)}s`,
+        process: first.process,
+      });
+    } else if (items.length >= 8) {
+      anomalies.push({
+        key: `burst:${groupKey}`,
+        kind: 'burst',
+        severity: 'amber',
+        label: `BURST ×${items.length}`,
+        detail: `${first.process} opened ${items.length}× to ${endpoint} (${first.asnLabel}) in 10m`,
+        process: first.process,
+      });
+    }
+  });
+
+  repeatSummary.sort((a, b) => b.count - a.count);
+
+  return {
+    anomalies,
+    totalOpened,
+    uniqueDestinations: destSet.size,
+    topRepeatTargets: repeatSummary.slice(0, 4).map((r) => r.text),
+  };
+}
+
 export function buildTelemetryAiSnapshot(
   connections: ReadonlyMap<string, TrackedConnection>,
   host: { city?: string; country?: string; publicIp?: string },
-  recentEvents: readonly ConnectionOpenEvent[]
+  recentEvents: readonly ConnectionOpenEvent[],
+  historyEvents: readonly HistoricalConnectionEvent[] = [],
+  nowMs: number = Date.now()
 ): TelemetryAiSnapshot {
   const top = computeTopTalkers(connections, 5);
   let activeSockets = 0;
@@ -431,6 +580,9 @@ export function buildTelemetryAiSnapshot(
     }
   });
 
+  const historyDiag = detectBeaconingAndBursts(historyEvents, nowMs);
+  historyDiag.anomalies.forEach((anom) => anomalies.push(anom));
+
   top.processes.forEach((proc) => {
     if (proc.share >= 0.45 && proc.bytesPerSec > 0) {
       anomalies.push({
@@ -439,6 +591,7 @@ export function buildTelemetryAiSnapshot(
         severity: 'rose',
         label: `${(proc.share * 100).toFixed(0)}% SHARE`,
         detail: `${proc.label} driving ${formatByteRate(proc.bytesPerSec)} across ${proc.socketCount} socket(s)`,
+        process: proc.label,
       });
     }
   });
@@ -508,6 +661,15 @@ export function buildTelemetryAiSnapshot(
     anomalies: anomalies.slice(0, 8),
     notableSockets,
     recentDestinations,
+    ...(historyDiag.totalOpened > 0
+      ? {
+          window10m: {
+            totalOpened: historyDiag.totalOpened,
+            uniqueDestinations: historyDiag.uniqueDestinations,
+            topRepeatTargets: historyDiag.topRepeatTargets,
+          },
+        }
+      : {}),
   };
 }
 

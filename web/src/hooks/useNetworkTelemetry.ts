@@ -16,9 +16,11 @@ import type {
 import {
   TICK_INTERVAL_MS,
   advanceConnectionLifecycle,
+  appendHistoryEvent,
   computeTopTalkers,
   deriveGlobeTelemetry,
   makeCoordKey,
+  type HistoricalConnectionEvent,
 } from '../utils/telemetryModel';
 
 export { makeCoordKey };
@@ -35,6 +37,13 @@ interface UseNetworkTelemetryOptions {
   hostLng?: number;
 }
 
+export interface HostPinOverride {
+  lat: number;
+  lng: number;
+  city?: string;
+  country?: string;
+}
+
 export interface HostLocationInfo {
   lat: number;
   lng: number;
@@ -42,6 +51,55 @@ export interface HostLocationInfo {
   country?: string;
   publicIp?: string;
   isValid: boolean;
+  isPinned?: boolean;
+  exitCity?: string;
+  exitCountry?: string;
+}
+
+const HOST_OVERRIDE_STORAGE_KEY = 'netmon.hostOverride';
+
+function readInitialHostOverride(): HostPinOverride | null {
+  const params = new URLSearchParams(window.location.search);
+  const qLat = Number(params.get('hostLat'));
+  const qLng = Number(params.get('hostLng'));
+  if (
+    params.has('hostLat') &&
+    params.has('hostLng') &&
+    Number.isFinite(qLat) &&
+    Number.isFinite(qLng) &&
+    qLat >= -90 && qLat <= 90 &&
+    qLng >= -180 && qLng <= 180 &&
+    (qLat !== 0 || qLng !== 0)
+  ) {
+    return {
+      lat: qLat,
+      lng: qLng,
+      city: params.get('hostCity') || undefined,
+      country: params.get('hostCountry') || undefined,
+    };
+  }
+  try {
+    const raw = window.localStorage.getItem(HOST_OVERRIDE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<HostPinOverride>;
+    if (
+      typeof parsed.lat === 'number' && Number.isFinite(parsed.lat) &&
+      typeof parsed.lng === 'number' && Number.isFinite(parsed.lng) &&
+      parsed.lat >= -90 && parsed.lat <= 90 &&
+      parsed.lng >= -180 && parsed.lng <= 180 &&
+      (parsed.lat !== 0 || parsed.lng !== 0)
+    ) {
+      return {
+        lat: parsed.lat,
+        lng: parsed.lng,
+        city: typeof parsed.city === 'string' ? parsed.city : undefined,
+        country: typeof parsed.country === 'string' ? parsed.country : undefined,
+      };
+    }
+  } catch {
+    // Ignore malformed storage
+  }
+  return null;
 }
 
 /**
@@ -69,13 +127,15 @@ export function useNetworkTelemetry({
   const [cameraFocusTarget, setCameraFocusTarget] = useState<CameraFocusTarget | null>(null);
 
   const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
-  const [hostLocation, setHostLocation] = useState<HostLocationInfo>({
+  const [hostOverride, setHostOverrideState] = useState<HostPinOverride | null>(readInitialHostOverride);
+  const [daemonHostLocation, setDaemonHostLocation] = useState<HostLocationInfo>({
     lat: hostLat,
     lng: hostLng,
     isValid: false,
   });
   const [connections, setConnections] = useState<Map<string, TrackedConnection>>(new Map());
   const [recentEvents, setRecentEvents] = useState<ConnectionOpenEvent[]>([]);
+  const [historyEvents, setHistoryEvents] = useState<HistoricalConnectionEvent[]>([]);
   const [isStreamPaused, setIsStreamPaused] = useState<boolean>(false);
   const [pausedBufferedCount, setPausedBufferedCount] = useState<number>(0);
 
@@ -144,7 +204,7 @@ export function useNetworkTelemetry({
 
         if (data.type === 'host_info') {
           if (data.isValid && data.latitude !== 0 && data.longitude !== 0) {
-            setHostLocation({
+            setDaemonHostLocation({
               lat: data.latitude,
               lng: data.longitude,
               city: data.city,
@@ -174,6 +234,8 @@ export function useNetworkTelemetry({
             });
             return next;
           });
+
+          setHistoryEvents((prev) => appendHistoryEvent(prev, data, now));
 
           if (isStreamPausedRef.current) {
             // Keep the globe live while buffering incoming feed rows until resumed.
@@ -328,6 +390,34 @@ export function useNetworkTelemetry({
     });
   }, []);
 
+  const setHostOverride = useCallback((next: HostPinOverride | null) => {
+    setHostOverrideState(next);
+    try {
+      if (next) {
+        window.localStorage.setItem(HOST_OVERRIDE_STORAGE_KEY, JSON.stringify(next));
+      } else {
+        window.localStorage.removeItem(HOST_OVERRIDE_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const hostLocation = useMemo<HostLocationInfo>(() => {
+    if (!hostOverride) return daemonHostLocation;
+    return {
+      lat: hostOverride.lat,
+      lng: hostOverride.lng,
+      city: hostOverride.city,
+      country: hostOverride.country,
+      publicIp: daemonHostLocation.publicIp,
+      isValid: true,
+      isPinned: true,
+      exitCity: daemonHostLocation.city,
+      exitCountry: daemonHostLocation.country,
+    };
+  }, [daemonHostLocation, hostOverride]);
+
   // 4. Trunking & Arc Calculation driven by real Netlink throughput and cumulative bytes
   const { arcs, points, liveSocketCount, totalBytesPerSec } = useMemo(
     () =>
@@ -416,6 +506,7 @@ export function useNetworkTelemetry({
     conduitCount: arcs.length,
     totalBytesPerSec,
     recentEvents,
+    historyEvents,
     isStreamPaused,
     pausedBufferedCount,
     toggleStreamPaused,
@@ -424,6 +515,8 @@ export function useNetworkTelemetry({
     arcs,
     points,
     hostLocation,
+    hostOverride,
+    setHostOverride,
     selectedInspection,
     inspectedConnections,
     cameraFocusTarget,

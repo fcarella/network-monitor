@@ -21,6 +21,7 @@ import {
   formatByteCount,
   formatByteRate,
   formatSnapshotForClipboard,
+  type HistoricalConnectionEvent,
   type TelemetryAnomaly,
   type TopTalkersSummary,
 } from '../utils/telemetryModel';
@@ -36,6 +37,13 @@ export type DrawerTab = 'inspector' | 'summary';
 const OLLAMA_MODEL_STORAGE_KEY = 'netmon.ollamaModel';
 
 /** Host geolocation summary displayed in the Analyze Mode top bar. */
+export interface HostPinInput {
+  lat: number;
+  lng: number;
+  city?: string;
+  country?: string;
+}
+
 export interface HostDisplayLocation {
   lat: number;
   lng: number;
@@ -43,7 +51,16 @@ export interface HostDisplayLocation {
   country?: string;
   publicIp?: string;
   isValid?: boolean;
+  isPinned?: boolean;
+  exitCity?: string;
+  exitCountry?: string;
 }
+
+const HOST_PRESETS: Array<{ label: string; value: HostPinInput }> = [
+  { label: 'Sault Ste. Marie', value: { city: 'Sault Ste. Marie', country: 'CA', lat: 46.5136, lng: -84.3358 } },
+  { label: 'Toronto', value: { city: 'Toronto', country: 'CA', lat: 43.6532, lng: -79.3832 } },
+  { label: 'Ottawa', value: { city: 'Ottawa', country: 'CA', lat: 45.4215, lng: -75.6972 } },
+];
 
 /** Props accepted by `TelemetryHeader`. */
 export interface TelemetryHeaderProps {
@@ -65,6 +82,7 @@ export interface TelemetryHeaderProps {
   isSummaryOpen?: boolean;
   onToggleSummary?: () => void;
   hostLocation: HostDisplayLocation;
+  onSetHostOverride?: (override: HostPinInput | null) => void;
 }
 
 /** Props accepted by `TelemetryInspectDrawer`. */
@@ -74,6 +92,7 @@ export interface TelemetryInspectDrawerProps {
   allConnections?: ReadonlyMap<string, TrackedConnection>;
   hostLocation?: HostDisplayLocation;
   recentEvents?: ConnectionOpenEvent[];
+  historyEvents?: readonly HistoricalConnectionEvent[];
   status?: 'connecting' | 'connected' | 'disconnected';
   topTalkers?: TopTalkersSummary;
   activeTab?: DrawerTab;
@@ -308,6 +327,8 @@ const CopyTextButton: React.FC<{ text: string; title?: string }> = ({
  * Minimalist frosted-glass floating pill rendered in Display Mode along with a subtle
  * top-right local clock and `[F]` fullscreen toggle.
  */
+const DISPLAY_IDLE_FADE_MS = 4000;
+
 export const DisplayPill: React.FC<DisplayPillProps> = ({
   onToggleMode,
   status,
@@ -317,6 +338,8 @@ export const DisplayPill: React.FC<DisplayPillProps> = ({
 }) => {
   const [clockText, setClockText] = useState<string>(() => formatAmbientClock(new Date()));
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => Boolean(document.fullscreenElement));
+  const [isIdle, setIsIdle] = useState<boolean>(false);
+  const isHoveringChromeRef = useRef<boolean>(false);
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
@@ -327,12 +350,25 @@ export const DisplayPill: React.FC<DisplayPillProps> = ({
   };
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
+    const clockTimer = window.setInterval(() => {
       setClockText(formatAmbientClock(new Date()));
     }, 15000);
 
+    let idleTimer = window.setTimeout(() => {
+      if (!isHoveringChromeRef.current) setIsIdle(true);
+    }, DISPLAY_IDLE_FADE_MS);
+
+    const wakeChrome = () => {
+      setIsIdle(false);
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => {
+        if (!isHoveringChromeRef.current) setIsIdle(true);
+      }, DISPLAY_IDLE_FADE_MS);
+    };
+
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     const onKeyDown = (e: KeyboardEvent) => {
+      wakeChrome();
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'f' || e.key === 'F') {
         toggleFullscreen();
@@ -340,17 +376,38 @@ export const DisplayPill: React.FC<DisplayPillProps> = ({
     };
 
     document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('pointermove', wakeChrome, { passive: true });
+    window.addEventListener('pointerdown', wakeChrome, { passive: true });
+    window.addEventListener('wheel', wakeChrome, { passive: true });
+    window.addEventListener('touchstart', wakeChrome, { passive: true });
     window.addEventListener('keydown', onKeyDown);
+
     return () => {
-      window.clearInterval(timer);
+      window.clearInterval(clockTimer);
+      window.clearTimeout(idleTimer);
       document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('pointermove', wakeChrome);
+      window.removeEventListener('pointerdown', wakeChrome);
+      window.removeEventListener('wheel', wakeChrome);
+      window.removeEventListener('touchstart', wakeChrome);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
 
+  const idleClass = isIdle ? ' nm-display-chrome--idle' : '';
+
   return (
     <>
-      <div className="nm-display-top-right">
+      <div
+        className={`nm-display-top-right nm-display-chrome${idleClass}`}
+        onMouseEnter={() => {
+          isHoveringChromeRef.current = true;
+          setIsIdle(false);
+        }}
+        onMouseLeave={() => {
+          isHoveringChromeRef.current = false;
+        }}
+      >
         <span className="nm-display-clock">{clockText}</span>
         <button
           type="button"
@@ -364,8 +421,18 @@ export const DisplayPill: React.FC<DisplayPillProps> = ({
         </button>
       </div>
 
-      <div className="nm-display-pill-anchor">
-        <aside aria-label="Ambient Telemetry Summary" className="nm-display-pill">
+      <div className={`nm-display-pill-anchor nm-display-chrome${idleClass}`}>
+        <aside
+          aria-label="Ambient Telemetry Summary"
+          className="nm-display-pill"
+          onMouseEnter={() => {
+            isHoveringChromeRef.current = true;
+            setIsIdle(false);
+          }}
+          onMouseLeave={() => {
+            isHoveringChromeRef.current = false;
+          }}
+        >
           <div className="nm-display-brand">
             <span className={`nm-status-dot nm-status-dot--${status}`} aria-hidden="true" />
             <span className="nm-display-title">NETMON</span>
@@ -415,11 +482,52 @@ export const TelemetryHeader: React.FC<TelemetryHeaderProps> = ({
   isSummaryOpen,
   onToggleSummary,
   hostLocation,
+  onSetHostOverride,
 }) => {
+  const [isHostOpen, setIsHostOpen] = useState<boolean>(false);
+  const [pinCity, setPinCity] = useState<string>(hostLocation.city ?? '');
+  const [pinCountry, setPinCountry] = useState<string>(hostLocation.country ?? '');
+  const [pinLat, setPinLat] = useState<string>(hostLocation.lat.toFixed(4));
+  const [pinLng, setPinLng] = useState<string>(hostLocation.lng.toFixed(4));
+  const [pinError, setPinError] = useState<string | null>(null);
+
   const isOffline = status === 'disconnected';
   const hostPlace =
     [hostLocation.city, hostLocation.country].filter(Boolean).join(', ') || 'Resolving...';
+  const exitPlace = [hostLocation.exitCity, hostLocation.exitCountry].filter(Boolean).join(', ');
   const mutedCount = mutedProcesses?.size ?? 0;
+
+  const openHostEditor = () => {
+    setPinCity(hostLocation.city ?? '');
+    setPinCountry(hostLocation.country ?? '');
+    setPinLat(hostLocation.lat.toFixed(4));
+    setPinLng(hostLocation.lng.toFixed(4));
+    setPinError(null);
+    setIsHostOpen((prev) => !prev);
+  };
+
+  const applyHostPin = () => {
+    const lat = Number(pinLat);
+    const lng = Number(pinLng);
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 || lat > 90 ||
+      lng < -180 || lng > 180 ||
+      (lat === 0 && lng === 0)
+    ) {
+      setPinError('Enter valid lat (-90..90) and lng (-180..180), not (0, 0).');
+      return;
+    }
+    onSetHostOverride?.({
+      lat,
+      lng,
+      city: pinCity.trim() || undefined,
+      country: pinCountry.trim() || undefined,
+    });
+    setPinError(null);
+    setIsHostOpen(false);
+  };
 
   return (
     <header className="nm-header">
@@ -432,13 +540,117 @@ export const TelemetryHeader: React.FC<TelemetryHeaderProps> = ({
 
           <div className="nm-v-divider" aria-hidden="true" />
 
-          <div className="nm-host-meta">
-            <span className="nm-host-kicker">HOST:</span>
-            <span className={`nm-host-value${isOffline ? ' nm-host-value--dim' : ''}`}>
-              {hostPlace}
-              {hostLocation.publicIp ? ` · ${hostLocation.publicIp}` : ''}
-              {` (${hostLocation.lat.toFixed(2)}°, ${hostLocation.lng.toFixed(2)}°)`}
-            </span>
+          <div className="nm-host-anchor">
+            <button
+              type="button"
+              onClick={openHostEditor}
+              aria-expanded={isHostOpen}
+              className={`nm-host-btn nm-focus${hostLocation.isPinned ? ' nm-host-btn--pinned' : ''}`}
+              title="Click to pin physical host coordinates (useful when on a VPN)"
+            >
+              <span className="nm-host-kicker">HOST:</span>
+              {hostLocation.isPinned && <span className="nm-host-pin-tag">PIN</span>}
+              <span className={`nm-host-value${isOffline ? ' nm-host-value--dim' : ''}`}>
+                {hostPlace}
+                {` (${hostLocation.lat.toFixed(2)}°, ${hostLocation.lng.toFixed(2)}°)`}
+                {hostLocation.isPinned && exitPlace ? ` · EXIT: ${exitPlace}` : ''}
+                {hostLocation.publicIp ? ` · ${hostLocation.publicIp}` : ''}
+              </span>
+            </button>
+
+            {isHostOpen && (
+              <div className="nm-host-popover" role="dialog" aria-label="Host location override">
+                <div className="nm-socket-card-top">
+                  <span className="nm-kicker">HOST ORIGIN OVERRIDE</span>
+                  <button
+                    type="button"
+                    onClick={() => setIsHostOpen(false)}
+                    className="nm-btn nm-btn--icon nm-focus"
+                    style={{ width: '22px', height: '22px' }}
+                    aria-label="Close host editor"
+                  >
+                    <CloseIcon size={12} />
+                  </button>
+                </div>
+
+                <div className="nm-host-presets">
+                  {HOST_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        onSetHostOverride?.(preset.value);
+                        setIsHostOpen(false);
+                      }}
+                      className="nm-btn nm-btn--xs nm-focus"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="nm-host-form-grid">
+                  <label className="nm-host-field">
+                    <span className="nm-meta-key">CITY</span>
+                    <input
+                      type="text"
+                      value={pinCity}
+                      onChange={(e) => setPinCity(e.target.value)}
+                      className="nm-host-input"
+                    />
+                  </label>
+                  <label className="nm-host-field">
+                    <span className="nm-meta-key">COUNTRY</span>
+                    <input
+                      type="text"
+                      value={pinCountry}
+                      onChange={(e) => setPinCountry(e.target.value)}
+                      className="nm-host-input"
+                    />
+                  </label>
+                  <label className="nm-host-field">
+                    <span className="nm-meta-key">LAT</span>
+                    <input
+                      type="text"
+                      value={pinLat}
+                      onChange={(e) => setPinLat(e.target.value)}
+                      className="nm-host-input"
+                    />
+                  </label>
+                  <label className="nm-host-field">
+                    <span className="nm-meta-key">LNG</span>
+                    <input
+                      type="text"
+                      value={pinLng}
+                      onChange={(e) => setPinLng(e.target.value)}
+                      className="nm-host-input"
+                    />
+                  </label>
+                </div>
+
+                {pinError && <div className="nm-ai-error">{pinError}</div>}
+
+                <div className="nm-ai-actions">
+                  <button
+                    type="button"
+                    onClick={applyHostPin}
+                    className="nm-btn nm-btn--xs nm-btn--primary-solid nm-focus"
+                  >
+                    PIN LOCATION
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetHostOverride?.(null);
+                      setIsHostOpen(false);
+                    }}
+                    className="nm-btn nm-btn--xs nm-focus"
+                  >
+                    USE AUTO (IPINFO)
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -622,6 +834,7 @@ export const TelemetryInspectDrawer: React.FC<TelemetryInspectDrawerProps> = ({
   allConnections,
   hostLocation,
   recentEvents = [],
+  historyEvents = [],
   status = 'connected',
   topTalkers,
   activeTab,
@@ -683,8 +896,14 @@ export const TelemetryInspectDrawer: React.FC<TelemetryInspectDrawerProps> = ({
   // Compute deterministic snapshot & anomaly flags only while SUMMARY is visible
   const liveSnapshot = useMemo(() => {
     if (currentTab !== 'summary' || !allConnections) return null;
-    return buildTelemetryAiSnapshot(allConnections, hostLocation ?? {}, recentEvents);
-  }, [currentTab, allConnections, hostLocation, recentEvents]);
+    return buildTelemetryAiSnapshot(
+      allConnections,
+      hostLocation ?? {},
+      recentEvents,
+      historyEvents,
+      nowMs
+    );
+  }, [currentTab, allConnections, hostLocation, recentEvents, historyEvents, nowMs]);
 
   const handleAnalyzeSnapshot = async () => {
     if (aiStreaming) {
@@ -694,12 +913,18 @@ export const TelemetryInspectDrawer: React.FC<TelemetryInspectDrawerProps> = ({
     }
 
     const sourceMap = allConnections ?? new Map<string, TrackedConnection>();
-    if (sourceMap.size === 0) {
-      setAiError('No active or decaying sockets to analyze yet.');
+    if (sourceMap.size === 0 && historyEvents.length === 0) {
+      setAiError('No active sockets or 10m history to analyze yet.');
       return;
     }
 
-    const snapshot = buildTelemetryAiSnapshot(sourceMap, hostLocation ?? {}, recentEvents);
+    const snapshot = buildTelemetryAiSnapshot(
+      sourceMap,
+      hostLocation ?? {},
+      recentEvents,
+      historyEvents,
+      nowMs
+    );
     const { system, user } = buildSnapshotPrompt(snapshot);
 
     const controller = new AbortController();
@@ -736,6 +961,10 @@ export const TelemetryInspectDrawer: React.FC<TelemetryInspectDrawerProps> = ({
       const procKey = anom.key.slice(5);
       const matched = topTalkers?.processes.find((p) => p.key === procKey)?.label ?? procKey;
       onSoloProcess?.(matched);
+      return;
+    }
+    if ((anom.kind === 'beaconing' || anom.kind === 'burst') && anom.process) {
+      onSoloProcess?.(anom.process);
       return;
     }
     const targetConn = allConnections?.get(anom.key);
@@ -1196,7 +1425,10 @@ export const TelemetryInspectDrawer: React.FC<TelemetryInspectDrawerProps> = ({
               {liveSnapshot && liveSnapshot.anomalies.length > 0 && (
                 <div className="nm-ai-anomalies" aria-label="Detected heuristic signals">
                   {liveSnapshot.anomalies.slice(0, 4).map((anom) => {
-                    const isProc = anom.kind === 'high-share';
+                    const isProc =
+                      anom.kind === 'high-share' ||
+                      anom.kind === 'beaconing' ||
+                      anom.kind === 'burst';
                     return (
                       <button
                         key={`${anom.kind}-${anom.key}`}

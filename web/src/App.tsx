@@ -40,6 +40,7 @@ export function App() {
     conduitCount,
     totalBytesPerSec,
     recentEvents,
+    historyEvents,
     isStreamPaused,
     pausedBufferedCount,
     toggleStreamPaused,
@@ -48,6 +49,7 @@ export function App() {
     arcs,
     points,
     hostLocation,
+    setHostOverride,
     selectedInspection,
     inspectedConnections,
     cameraFocusTarget,
@@ -121,6 +123,7 @@ export function App() {
           isSummaryOpen={isDrawerOpen && drawerTab === 'summary'}
           onToggleSummary={handleToggleSummary}
           hostLocation={hostLocation}
+          onSetHostOverride={setHostOverride}
         />
       )}
 
@@ -163,6 +166,7 @@ export function App() {
             allConnections={connections}
             hostLocation={hostLocation}
             recentEvents={recentEvents}
+            historyEvents={historyEvents}
             status={status}
             topTalkers={topTalkers}
             activeTab={drawerTab}
