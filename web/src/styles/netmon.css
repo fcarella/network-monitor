@@ -1949,3 +1949,94 @@ body,
   outline: none;
   border-color: var(--nm-primary);
 }
+
+/* === DAEMON CONTROL POPOVER === */
+.nm-daemon-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--nm-r-full);
+  background-color: var(--nm-primary);
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.85);
+}
+
+.nm-daemon-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: 344px;
+  max-width: calc(100vw - 32px);
+  padding: var(--nm-md);
+  border-radius: var(--nm-r-md);
+  background-color: var(--nm-surface-container);
+  border: 1px solid var(--nm-border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: var(--nm-sm);
+}
+
+.nm-daemon-head-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nm-daemon-ver {
+  padding: 1px 5px;
+  border-radius: var(--nm-r-xs);
+  background-color: var(--nm-surface-low);
+  border: 1px solid var(--nm-border-subtle);
+  font-family: var(--nm-font-mono);
+  font-size: 10px;
+  color: var(--nm-on-surface-variant);
+}
+
+.nm-daemon-status-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--nm-xs);
+}
+
+.nm-daemon-mode {
+  font-size: 11px;
+  color: var(--nm-amber);
+}
+
+.nm-daemon-mode--ebpf {
+  color: var(--nm-success);
+}
+
+.nm-daemon-loading {
+  font-family: var(--nm-font-mono);
+  font-size: 11px;
+  color: var(--nm-on-surface-variant);
+  padding: 4px 0;
+}
+
+.nm-daemon-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--nm-border-subtle);
+}
+
+.nm-daemon-feedback {
+  padding: 5px 8px;
+  border-radius: var(--nm-r-xs);
+  font-family: var(--nm-font-mono);
+  font-size: 11px;
+}
+
+.nm-daemon-feedback--ok {
+  background-color: rgba(0, 56, 36, 0.65);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: var(--nm-on-success-container);
+}
+
+.nm-daemon-feedback--err {
+  background-color: rgba(64, 45, 0, 0.6);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: var(--nm-on-amber-container);
+}

@@ -36,6 +36,13 @@ export function App() {
     setIsTrunked,
     status,
     reconnectNow,
+    daemonStatus,
+    daemonFeedback,
+    refreshDaemonStatus,
+    setDaemonScanInterval,
+    triggerOriginProbe,
+    setServerFilter,
+    clearServerFilter,
     activeCount,
     conduitCount,
     totalBytesPerSec,
@@ -100,6 +107,13 @@ export function App() {
     clearInspection();
   };
 
+  const cornerBadgeText =
+    status === 'disconnected'
+      ? 'TELEMETRY LINK OFFLINE'
+      : daemonStatus?.ebpfActive
+        ? 'WEBGL · eBPF + NETLINK'
+        : 'WEBGL · NETLINK';
+
   return (
     <main className="nm-shell">
       {/* Slot 0: Analyze Mode top toolbar, solo/mute process strip & reconnect banner */}
@@ -109,6 +123,13 @@ export function App() {
           status={status}
           wsUrl={WS_URL}
           onReconnectNow={reconnectNow}
+          daemonStatus={daemonStatus}
+          daemonFeedback={daemonFeedback}
+          onRefreshDaemonStatus={refreshDaemonStatus}
+          onSetScanInterval={setDaemonScanInterval}
+          onTriggerOriginProbe={triggerOriginProbe}
+          onSetServerFilter={setServerFilter}
+          onClearServerFilter={() => clearServerFilter(true)}
           activeCount={activeCount}
           conduitCount={conduitCount}
           totalBytesPerSec={totalBytesPerSec}
@@ -144,7 +165,7 @@ export function App() {
             <div
               className={`nm-globe-corner-badge${status === 'disconnected' ? ' nm-globe-corner-badge--offline' : ''}`}
             >
-              {status === 'disconnected' ? 'TELEMETRY LINK OFFLINE' : 'WEBGL · NETLINK'}
+              {cornerBadgeText}
             </div>
           )}
 

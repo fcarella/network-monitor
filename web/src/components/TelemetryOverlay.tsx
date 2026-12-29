@@ -1,17 +1,19 @@
 /**
  * @file TelemetryOverlay.tsx
- * @brief NETMON Cyber-NOC HUD components for Analyze Mode (`TelemetryHeader`,
- *        `TelemetryInspectDrawer` with Inspector/Summary tabs and local Ollama AI Analyst,
- *        `TelemetryStreamDock`) and Display Mode (`DisplayPill`).
+ * @brief NETMON Cyber-NOC HUD components for Analyze Mode (`TelemetryHeader` with Host Override
+ *        and Daemon Control popovers, `TelemetryInspectDrawer` with Inspector/Summary tabs and
+ *        local Ollama AI Analyst, `TelemetryStreamDock`) and Display Mode (`DisplayPill`).
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import '../styles/netmon.css';
 import { AiFormattedText } from './AiFormattedText';
 import type {
   ConnectionOpenEvent,
+  DaemonStatusResult,
   InspectionSelection,
   TrackedConnection,
 } from '../types/telemetry';
+import type { DaemonFeedback } from '../hooks/useNetworkTelemetry';
 import {
   buildSnapshotPrompt,
   buildSocketExplainPrompt,
@@ -35,6 +37,7 @@ import {
 export type DrawerTab = 'inspector' | 'summary';
 
 const OLLAMA_MODEL_STORAGE_KEY = 'netmon.ollamaModel';
+const SCAN_INTERVAL_PRESETS = [250, 500, 1000, 2000] as const;
 
 /** Host geolocation summary displayed in the Analyze Mode top bar. */
 export interface HostPinInput {
@@ -68,6 +71,13 @@ export interface TelemetryHeaderProps {
   status: 'connecting' | 'connected' | 'disconnected';
   wsUrl?: string;
   onReconnectNow?: () => void;
+  daemonStatus?: DaemonStatusResult | null;
+  daemonFeedback?: DaemonFeedback | null;
+  onRefreshDaemonStatus?: () => void;
+  onSetScanInterval?: (intervalMs: number) => void;
+  onTriggerOriginProbe?: () => void;
+  onSetServerFilter?: (filter: { process?: string; minBytesPerSec?: number; replay?: boolean }) => void;
+  onClearServerFilter?: () => void;
   activeCount: number;
   conduitCount: number;
   totalBytesPerSec: number;
@@ -468,6 +478,13 @@ export const TelemetryHeader: React.FC<TelemetryHeaderProps> = ({
   status,
   wsUrl = 'ws://localhost:8080',
   onReconnectNow,
+  daemonStatus,
+  daemonFeedback,
+  onRefreshDaemonStatus,
+  onSetScanInterval,
+  onTriggerOriginProbe,
+  onSetServerFilter,
+  onClearServerFilter,
   activeCount,
   conduitCount,
   totalBytesPerSec,
@@ -491,11 +508,20 @@ export const TelemetryHeader: React.FC<TelemetryHeaderProps> = ({
   const [pinLng, setPinLng] = useState<string>(hostLocation.lng.toFixed(4));
   const [pinError, setPinError] = useState<string | null>(null);
 
+  const [isDaemonOpen, setIsDaemonOpen] = useState<boolean>(false);
+  const [srvProc, setSrvProc] = useState<string>('');
+  const [srvMinRate, setSrvMinRate] = useState<string>('0');
+  const [srvError, setSrvError] = useState<string | null>(null);
+
   const isOffline = status === 'disconnected';
   const hostPlace =
     [hostLocation.city, hostLocation.country].filter(Boolean).join(', ') || 'Resolving...';
   const exitPlace = [hostLocation.exitCity, hostLocation.exitCountry].filter(Boolean).join(', ');
   const mutedCount = mutedProcesses?.size ?? 0;
+
+  const hasServerFilter = Boolean(
+    daemonStatus && (daemonStatus.filter.process.length > 0 || daemonStatus.filter.minBytesPerSec > 0)
+  );
 
   const openHostEditor = () => {
     setPinCity(hostLocation.city ?? '');
@@ -503,7 +529,35 @@ export const TelemetryHeader: React.FC<TelemetryHeaderProps> = ({
     setPinLat(hostLocation.lat.toFixed(4));
     setPinLng(hostLocation.lng.toFixed(4));
     setPinError(null);
+    setIsDaemonOpen(false);
     setIsHostOpen((prev) => !prev);
+  };
+
+  const openDaemonControl = () => {
+    const nextOpen = !isDaemonOpen;
+    if (nextOpen) {
+      setIsHostOpen(false);
+      setSrvProc(daemonStatus?.filter.process ?? '');
+      setSrvMinRate(String(daemonStatus?.filter.minBytesPerSec ?? 0));
+      setSrvError(null);
+      onRefreshDaemonStatus?.();
+    }
+    setIsDaemonOpen(nextOpen);
+  };
+
+  const applyServerFilter = () => {
+    const trimmedRate = srvMinRate.trim();
+    const minRate = trimmedRate === '' ? 0 : Number(trimmedRate);
+    if (!Number.isFinite(minRate) || minRate < 0) {
+      setSrvError('Enter a non-negative bytes/sec threshold.');
+      return;
+    }
+    setSrvError(null);
+    onSetServerFilter?.({
+      process: srvProc.trim(),
+      minBytesPerSec: minRate,
+      replay: true,
+    });
   };
 
   const applyHostPin = () => {
@@ -703,6 +757,181 @@ export const TelemetryHeader: React.FC<TelemetryHeaderProps> = ({
             >
               EXPLODED
             </button>
+          </div>
+
+          <div className="nm-host-anchor">
+            <button
+              type="button"
+              disabled={isOffline}
+              aria-expanded={isDaemonOpen}
+              onClick={openDaemonControl}
+              className={`nm-btn nm-focus${isDaemonOpen || hasServerFilter ? ' nm-btn--active' : ''}`}
+              title="Inspect daemon status, eBPF mode, scan interval, and server-side filters"
+            >
+              <span>DAEMON</span>
+              {hasServerFilter && <span className="nm-daemon-dot" aria-label="Server filter active" />}
+            </button>
+
+            {isDaemonOpen && (
+              <div className="nm-daemon-popover" role="dialog" aria-label="Daemon control">
+                <div className="nm-socket-card-top">
+                  <div className="nm-daemon-head-group">
+                    <span className="nm-kicker">DAEMON CONTROL</span>
+                    {daemonStatus && (
+                      <span className="nm-daemon-ver">v{daemonStatus.version}</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsDaemonOpen(false)}
+                    className="nm-btn nm-btn--icon nm-focus"
+                    style={{ width: '22px', height: '22px' }}
+                    aria-label="Close daemon control"
+                  >
+                    <CloseIcon size={12} />
+                  </button>
+                </div>
+
+                {daemonStatus ? (
+                  <div className="nm-daemon-status-grid">
+                    <div className="nm-stat-box">
+                      <span className="nm-stat-label">CAPTURE</span>
+                      <span
+                        className={`nm-stat-value nm-daemon-mode${daemonStatus.ebpfActive ? ' nm-daemon-mode--ebpf' : ''}`}
+                      >
+                        {daemonStatus.ebpfActive ? 'eBPF + NETLINK' : 'NETLINK ONLY'}
+                      </span>
+                    </div>
+                    <div className="nm-stat-box">
+                      <span className="nm-stat-label">CLIENTS</span>
+                      <span className="nm-stat-value">
+                        {daemonStatus.clients.total} ({daemonStatus.clients.webSocket}W/{daemonStatus.clients.local}C)
+                      </span>
+                    </div>
+                    <div className="nm-stat-box">
+                      <span className="nm-stat-label">INTERVAL</span>
+                      <span className="nm-stat-value" style={{ color: 'var(--nm-primary)' }}>
+                        {daemonStatus.scanIntervalMs} ms
+                      </span>
+                    </div>
+                    <div className="nm-stat-box">
+                      <span className="nm-stat-label">IPC SOCK</span>
+                      <span
+                        className="nm-stat-value"
+                        style={{
+                          color: daemonStatus.localListening
+                            ? 'var(--nm-success)'
+                            : 'var(--nm-on-surface-variant)',
+                        }}
+                      >
+                        {daemonStatus.localListening ? 'LISTENING' : 'DISABLED'}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="nm-daemon-loading">Querying daemon status...</div>
+                )}
+
+                <div className="nm-daemon-section">
+                  <span className="nm-meta-key">SCAN INTERVAL</span>
+                  <div className="nm-host-presets">
+                    {SCAN_INTERVAL_PRESETS.map((ms) => {
+                      const active = daemonStatus?.scanIntervalMs === ms;
+                      return (
+                        <button
+                          key={ms}
+                          type="button"
+                          onClick={() => onSetScanInterval?.(ms)}
+                          className={`nm-btn nm-btn--xs nm-focus${active ? ' nm-btn--active' : ''}`}
+                        >
+                          {ms}ms
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="nm-ai-actions">
+                  <button
+                    type="button"
+                    onClick={() => onTriggerOriginProbe?.()}
+                    className="nm-btn nm-btn--xs nm-btn--primary-text nm-focus"
+                    title="Trigger immediate ipinfo.io host origin refresh"
+                  >
+                    PROBE ORIGIN
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRefreshDaemonStatus?.()}
+                    className="nm-btn nm-btn--xs nm-focus"
+                  >
+                    REFRESH
+                  </button>
+                </div>
+
+                <div className="nm-daemon-section">
+                  <div className="nm-socket-card-top">
+                    <span className="nm-meta-key">SERVER-SIDE FILTER (THIS TAB)</span>
+                    {hasServerFilter && (
+                      <span className="nm-host-pin-tag">ACTIVE</span>
+                    )}
+                  </div>
+                  <div className="nm-host-form-grid">
+                    <label className="nm-host-field">
+                      <span className="nm-meta-key">PROCESS</span>
+                      <input
+                        type="text"
+                        value={srvProc}
+                        onChange={(e) => setSrvProc(e.target.value)}
+                        placeholder="e.g. chrome"
+                        className="nm-host-input"
+                      />
+                    </label>
+                    <label className="nm-host-field">
+                      <span className="nm-meta-key">MIN RATE (B/s)</span>
+                      <input
+                        type="text"
+                        value={srvMinRate}
+                        onChange={(e) => setSrvMinRate(e.target.value)}
+                        placeholder="0"
+                        className="nm-host-input"
+                      />
+                    </label>
+                  </div>
+                  {srvError && <div className="nm-ai-error">{srvError}</div>}
+                  <div className="nm-ai-actions">
+                    <button
+                      type="button"
+                      onClick={applyServerFilter}
+                      className="nm-btn nm-btn--xs nm-btn--primary-solid nm-focus"
+                    >
+                      APPLY FILTER
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSrvProc('');
+                        setSrvMinRate('0');
+                        setSrvError(null);
+                        onClearServerFilter?.();
+                      }}
+                      className="nm-btn nm-btn--xs nm-focus"
+                    >
+                      CLEAR
+                    </button>
+                  </div>
+                </div>
+
+                {daemonFeedback && (
+                  <div
+                    className={`nm-daemon-feedback${daemonFeedback.ok ? ' nm-daemon-feedback--ok' : ' nm-daemon-feedback--err'}`}
+                    role="status"
+                  >
+                    {daemonFeedback.text}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {onToggleSummary && (

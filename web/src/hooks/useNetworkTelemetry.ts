@@ -1,14 +1,18 @@
 /**
  * @file useNetworkTelemetry.ts
- * @brief React hook managing the netmon-daemon WebSocket stream, connection lifecycle decay,
- *        real Netlink `tcp_info` throughput weighting, coordinate trunking, solo/mute filters,
- *        stream freeze-frame buffering, Top Talkers aggregation, and Analyze Mode inspection state.
+ * @brief React hook managing the netmon-daemon WebSocket stream, bi-directional control
+ *        commands (`get_status`, `set_interval`, `probe_origin`, `set_filter`, `clear_filter`),
+ *        connection lifecycle decay, real Netlink `tcp_info` throughput weighting, coordinate
+ *        trunking, solo/mute filters, stream freeze-frame buffering, Top Talkers aggregation,
+ *        and Analyze Mode inspection state.
  */
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import type {
   AppMode,
   CameraFocusTarget,
   ConnectionOpenEvent,
+  DaemonFilter,
+  DaemonStatusResult,
   TelemetryMessage,
   TrackedConnection,
   InspectionSelection,
@@ -54,6 +58,12 @@ export interface HostLocationInfo {
   isPinned?: boolean;
   exitCity?: string;
   exitCountry?: string;
+}
+
+/** Transient status/error feedback shown inside the Daemon Control popover. */
+export interface DaemonFeedback {
+  ok: boolean;
+  text: string;
 }
 
 const HOST_OVERRIDE_STORAGE_KEY = 'netmon.hostOverride';
@@ -102,9 +112,60 @@ function readInitialHostOverride(): HostPinOverride | null {
   return null;
 }
 
+function parseDaemonFilter(value: unknown): DaemonFilter | null {
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.process !== 'string') return null;
+  if (typeof obj.excludeLocal !== 'boolean') return null;
+  if (typeof obj.minBytesPerSec !== 'number') return null;
+  return {
+    process: obj.process,
+    excludeLocal: obj.excludeLocal,
+    minBytesPerSec: obj.minBytesPerSec,
+  };
+}
+
+function parseDaemonStatus(value: unknown): DaemonStatusResult | null {
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  const clients = obj.clients as Record<string, unknown> | undefined;
+  const filter = parseDaemonFilter(obj.filter);
+  if (
+    typeof obj.version !== 'string' ||
+    typeof obj.port !== 'number' ||
+    typeof obj.localSocketPath !== 'string' ||
+    typeof obj.localListening !== 'boolean' ||
+    typeof obj.scanIntervalMs !== 'number' ||
+    typeof obj.activeSockets !== 'number' ||
+    !clients ||
+    typeof clients.total !== 'number' ||
+    typeof clients.webSocket !== 'number' ||
+    typeof clients.local !== 'number' ||
+    !filter
+  ) {
+    return null;
+  }
+  return {
+    version: obj.version,
+    port: obj.port,
+    localSocketPath: obj.localSocketPath,
+    localListening: obj.localListening,
+    scanIntervalMs: obj.scanIntervalMs,
+    activeSockets: obj.activeSockets,
+    ebpfActive: typeof obj.ebpfActive === 'boolean' ? obj.ebpfActive : undefined,
+    clients: {
+      total: clients.total,
+      webSocket: clients.webSocket,
+      local: clients.local,
+    },
+    filter,
+  };
+}
+
 /**
- * Connects to the daemon WebSocket server, tracks active and decaying sockets, and derives
- * filtered `GlobeArc`/`GlobePoint` models for either exploded or coordinate-trunked rendering.
+ * Connects to the daemon WebSocket server, tracks active and decaying sockets, handles
+ * bi-directional control commands, and derives filtered `GlobeArc`/`GlobePoint` models
+ * for either exploded or coordinate-trunked rendering.
  *
  * @note Coordinates at `(0, 0)` (Null Island / unresolved GeoIP) are excluded from rendered arcs and points.
  * @note Keep hook call order stable across edits to avoid Vite HMR hook-order mismatches.
@@ -138,6 +199,8 @@ export function useNetworkTelemetry({
   const [historyEvents, setHistoryEvents] = useState<HistoricalConnectionEvent[]>([]);
   const [isStreamPaused, setIsStreamPaused] = useState<boolean>(false);
   const [pausedBufferedCount, setPausedBufferedCount] = useState<number>(0);
+  const [daemonStatus, setDaemonStatus] = useState<DaemonStatusResult | null>(null);
+  const [daemonFeedback, setDaemonFeedback] = useState<DaemonFeedback | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<number | null>(null);
@@ -145,15 +208,54 @@ export function useNetworkTelemetry({
   const isStreamPausedRef = useRef<boolean>(false);
   const pendingEventsRef = useRef<ConnectionOpenEvent[]>([]);
   const connectRef = useRef<() => void>(() => {});
+  const requestIdRef = useRef<number>(1);
+  const feedbackTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     isStreamPausedRef.current = isStreamPaused;
   }, [isStreamPaused]);
 
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showDaemonFeedback = useCallback((ok: boolean, text: string) => {
+    setDaemonFeedback({ ok, text });
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setDaemonFeedback(null);
+      feedbackTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  const sendDaemonCommand = useCallback(
+    (cmd: string, params?: Record<string, unknown>): boolean => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        showDaemonFeedback(false, 'Daemon WebSocket is not connected.');
+        return false;
+      }
+      const requestId = requestIdRef.current++;
+      const payload: Record<string, unknown> = { cmd, requestId };
+      if (params !== undefined) {
+        payload.params = params;
+      }
+      ws.send(JSON.stringify(payload));
+      return true;
+    },
+    [showDaemonFeedback]
+  );
+
   // Keyboard shortcut listener ('D' for Display, 'A' for Analyze, Space to toggle, Esc to close drawer)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Do not hijack hotkeys while the user types in the stream search input.
+      // Do not hijack hotkeys while the user types in an input field.
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
 
       if (e.key === 'Escape') {
@@ -172,7 +274,7 @@ export function useNetworkTelemetry({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // 1. WebSocket Ingestion
+  // 1. WebSocket Ingestion & Control Replies
   const connect = useCallback(() => {
     if (reconnectTimeoutRef.current !== null) {
       clearTimeout(reconnectTimeoutRef.current);
@@ -190,9 +292,14 @@ export function useNetworkTelemetry({
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
-    ws.onopen = () => setStatus('connected');
+    ws.onopen = () => {
+      setStatus('connected');
+      const requestId = requestIdRef.current++;
+      ws.send(JSON.stringify({ cmd: 'get_status', requestId }));
+    };
     ws.onclose = () => {
       setStatus('disconnected');
+      setDaemonStatus(null);
       reconnectTimeoutRef.current = window.setTimeout(() => connectRef.current(), 2000);
     };
     ws.onerror = () => ws.close();
@@ -284,12 +391,86 @@ export function useNetworkTelemetry({
             });
             return next;
           });
+        } else if (data.type === 'command_ack') {
+          if (data.cmd === 'get_status') {
+            const parsed = parseDaemonStatus(data.result);
+            if (parsed) {
+              setDaemonStatus(parsed);
+            }
+          } else if (data.cmd === 'set_interval') {
+            const nextMs = data.result?.scanIntervalMs;
+            if (typeof nextMs === 'number') {
+              setDaemonStatus((prev) => (prev ? { ...prev, scanIntervalMs: nextMs } : prev));
+              showDaemonFeedback(true, `Scan interval updated to ${nextMs} ms`);
+            }
+          } else if (data.cmd === 'probe_origin') {
+            showDaemonFeedback(true, 'Host origin probe triggered');
+          } else if (data.cmd === 'set_filter') {
+            const nextFilter = parseDaemonFilter(data.result?.filter);
+            if (nextFilter) {
+              setDaemonStatus((prev) => (prev ? { ...prev, filter: nextFilter } : prev));
+              const activeLabel = nextFilter.process
+                ? `process "${nextFilter.process}"`
+                : nextFilter.minBytesPerSec > 0
+                  ? `>= ${nextFilter.minBytesPerSec} B/s`
+                  : 'unrestricted';
+              showDaemonFeedback(true, `Server filter: ${activeLabel}`);
+            }
+          } else if (data.cmd === 'clear_filter') {
+            const nextFilter = parseDaemonFilter(data.result?.filter);
+            if (nextFilter) {
+              setDaemonStatus((prev) => (prev ? { ...prev, filter: nextFilter } : prev));
+            }
+            showDaemonFeedback(true, 'Server filter cleared');
+          }
+        } else if (data.type === 'command_error') {
+          showDaemonFeedback(false, data.error || 'Daemon command failed');
         }
       } catch (err) {
         console.error('Failed to parse telemetry message:', err);
       }
     };
-  }, [wsUrl]);
+  }, [wsUrl, showDaemonFeedback]);
+
+  const refreshDaemonStatus = useCallback(() => {
+    sendDaemonCommand('get_status');
+  }, [sendDaemonCommand]);
+
+  const setDaemonScanInterval = useCallback(
+    (scanIntervalMs: number) => {
+      sendDaemonCommand('set_interval', { scanIntervalMs });
+    },
+    [sendDaemonCommand]
+  );
+
+  const triggerOriginProbe = useCallback(() => {
+    sendDaemonCommand('probe_origin');
+  }, [sendDaemonCommand]);
+
+  const setServerFilter = useCallback(
+    (filter: { process?: string; minBytesPerSec?: number; replay?: boolean }) => {
+      const doReplay = filter.replay ?? true;
+      const sent = sendDaemonCommand('set_filter', {
+        process: filter.process ?? '',
+        minBytesPerSec: filter.minBytesPerSec ?? 0,
+        replay: doReplay,
+      });
+      if (sent && doReplay) {
+        setConnections(new Map());
+      }
+    },
+    [sendDaemonCommand]
+  );
+
+  const clearServerFilter = useCallback(
+    (replay = true) => {
+      const sent = sendDaemonCommand('clear_filter', { replay });
+      if (sent && replay) {
+        setConnections(new Map());
+      }
+    },
+    [sendDaemonCommand]
+  );
 
   const reconnectNow = useCallback(() => {
     setStatus('connecting');
@@ -502,6 +683,13 @@ export function useNetworkTelemetry({
     setIsTrunked,
     status,
     reconnectNow,
+    daemonStatus,
+    daemonFeedback,
+    refreshDaemonStatus,
+    setDaemonScanInterval,
+    triggerOriginProbe,
+    setServerFilter,
+    clearServerFilter,
     activeCount: liveSocketCount,
     conduitCount: arcs.length,
     totalBytesPerSec,

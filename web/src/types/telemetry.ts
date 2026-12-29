@@ -70,13 +70,62 @@ export interface HeartbeatEvent {
   timestamp: string;
 }
 
+/** Per-client server-side filter descriptor managed by the daemon's `TelemetryServer`. */
+export interface DaemonFilter {
+  process: string;
+  excludeLocal: boolean;
+  minBytesPerSec: number;
+}
+
+/** Connected client breakdown returned inside `get_status`. */
+export interface DaemonClientsInfo {
+  total: number;
+  webSocket: number;
+  local: number;
+}
+
+/** Structured status payload returned by the daemon in response to `get_status`. */
+export interface DaemonStatusResult {
+  version: string;
+  port: number;
+  localSocketPath: string;
+  localListening: boolean;
+  scanIntervalMs: number;
+  activeSockets: number;
+  ebpfActive?: boolean;
+  clients: DaemonClientsInfo;
+  filter: DaemonFilter;
+}
+
+/** Unicast acknowledgement emitted by the daemon for valid inbound control commands. */
+export interface CommandAckEvent {
+  type: 'command_ack';
+  timestamp: string;
+  cmd: string;
+  requestId?: number | string;
+  ok: true;
+  result?: Record<string, unknown>;
+}
+
+/** Unicast error reply emitted by the daemon for malformed or invalid control commands. */
+export interface CommandErrorEvent {
+  type: 'command_error';
+  timestamp: string;
+  cmd?: string;
+  requestId?: number | string;
+  ok: false;
+  error: string;
+}
+
 /** Discriminated union of all WebSocket JSON frames handled by `useNetworkTelemetry`. */
 export type TelemetryMessage =
   | ConnectionOpenEvent
   | TrafficUpdateEvent
   | ConnectionCloseEvent
   | HeartbeatEvent
-  | HostInfoEvent;
+  | HostInfoEvent
+  | CommandAckEvent
+  | CommandErrorEvent;
 
 /**
  * Client-side socket record extending `ConnectionOpenEvent` with fade-out decay,
