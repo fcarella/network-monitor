@@ -1,8 +1,9 @@
 /**
  * @file main.cpp
  * @brief Entry point wiring CLI configuration, GeoResolver, HostOriginResolver, TelemetryServer,
- *        ConnectionMonitor, active-socket replay, bi-directional control commands, per-client
- *        server-side filtering, systemd readiness/watchdog, and SIGINT/SIGTERM shutdown.
+ *        ConnectionMonitor, EbpfMonitor (CO-RE tracepoint ring buffer with graceful Netlink fallback),
+ *        active-socket replay, bi-directional control commands, per-client server-side filtering,
+ *        systemd readiness/watchdog, and SIGINT/SIGTERM shutdown.
  *
  * Emits WebSocket and Unix Domain Socket JSON frames of type @c host_info, @c connection_open,
  * @c traffic_update, @c connection_close, @c heartbeat, @c command_ack, and @c command_error.
@@ -30,6 +31,7 @@
 #include <unistd.h>
 
 #include "ConnectionMonitor.h"
+#include "EbpfMonitor.h"
 #include "GeoResolver.h"
 #include "HostOriginResolver.h"
 #include "SystemdNotifier.h"
@@ -126,7 +128,7 @@ int main(int argc, char *argv[])
 
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("netmon-daemon-fc"));
-    app.setApplicationVersion(QStringLiteral("0.7.0"));
+    app.setApplicationVersion(QStringLiteral("0.8.0"));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(
@@ -165,12 +167,17 @@ int main(int argc, char *argv[])
         QStringLiteral("path"),
         QStringLiteral("/usr/share/GeoIP/GeoLite2-ASN.mmdb")
     );
+    const QCommandLineOption noEbpfOpt(
+        QStringLiteral("no-ebpf"),
+        QStringLiteral("Disable eBPF tracepoint monitoring and use Netlink polling only.")
+    );
 
     parser.addOption(portOpt);
     parser.addOption(intervalOpt);
     parser.addOption(socketOpt);
     parser.addOption(cityDbOpt);
     parser.addOption(asnDbOpt);
+    parser.addOption(noEbpfOpt);
     parser.process(app);
 
     bool okPort = false;
@@ -195,9 +202,10 @@ int main(int argc, char *argv[])
     }
     const QString cityDbPath = parser.value(cityDbOpt);
     const QString asnDbPath = parser.value(asnDbOpt);
+    const bool disableEbpf = parser.isSet(noEbpfOpt);
 
     qInfo() << "==========================================";
-    qInfo() << " Starting netmon-daemon-fc (Dual-Stack + IPC Control)";
+    qInfo() << " Starting netmon-daemon-fc (Dual-Stack + IPC + eBPF)";
     qInfo() << "==========================================";
 
     if (!signalsInstalled) {
@@ -264,6 +272,43 @@ int main(int argc, char *argv[])
         return static_cast<int>(replay.size());
     };
 
+    const auto emitConnectionOpen = [&server](const QJsonObject &packet) {
+        const QList<quint64> clients = server.clientIds();
+        if (clients.isEmpty()) {
+            return;
+        }
+        const QString serialized = QString::fromUtf8(QJsonDocument(packet).toJson(QJsonDocument::Compact));
+        for (quint64 clientId : clients) {
+            const ClientFilter filter = server.clientFilter(clientId);
+            if (TelemetryServer::matchesConnectionFilter(packet, filter)) {
+                server.sendToClient(clientId, serialized);
+            }
+        }
+    };
+
+    const auto emitConnectionClose = [&server, &activePackets](const QString &connectionKey) {
+        const QJsonObject closingPacket = activePackets.take(connectionKey);
+        if (closingPacket.isEmpty()) {
+            return;
+        }
+        const QList<quint64> clients = server.clientIds();
+        if (clients.isEmpty()) {
+            return;
+        }
+        QJsonObject packet;
+        packet[QStringLiteral("type")] = QStringLiteral("connection_close");
+        packet[QStringLiteral("timestamp")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        packet[QStringLiteral("key")] = connectionKey;
+        const QString serialized = QString::fromUtf8(QJsonDocument(packet).toJson(QJsonDocument::Compact));
+        for (quint64 clientId : clients) {
+            const ClientFilter filter = server.clientFilter(clientId);
+            if (filter.process.isEmpty() ||
+                TelemetryServer::matchesConnectionFilter(closingPacket, filter)) {
+                server.sendToClient(clientId, serialized);
+            }
+        }
+    };
+
     QObject::connect(&hostResolver, &HostOriginResolver::hostOriginUpdated,
                      [&server, &buildHostInfoPacket](const HostOriginInfo &origin) {
         const QString asnLabel = (origin.location.asn > 0)
@@ -295,12 +340,13 @@ int main(int argc, char *argv[])
         }
     });
 
-    // 4. Initialize Host Connection Monitor
+    // 4. Initialize Host Connection Monitor (Netlink) and optional CO-RE eBPF Monitor
     ConnectionMonitor monitor(scanIntervalMs, &app);
+    EbpfMonitor ebpfMonitor(&app);
 
     // 5. Bi-directional control commands from WebSocket or Unix Domain Socket clients
     QObject::connect(&server, &TelemetryServer::clientMessageReceived,
-                     [&app, &server, &monitor, &hostResolver, &activePackets, &replayActiveSocketsToClient]
+                     [&app, &server, &monitor, &ebpfMonitor, &hostResolver, &activePackets, &replayActiveSocketsToClient]
                      (quint64 clientId, const QString &peerAddr, const QString &rawMessage) {
         QJsonParseError parseError{};
         const QJsonDocument doc = QJsonDocument::fromJson(rawMessage.toUtf8(), &parseError);
@@ -426,6 +472,7 @@ int main(int argc, char *argv[])
             result[QStringLiteral("localListening")] = server.isLocalListening();
             result[QStringLiteral("scanIntervalMs")] = monitor.scanIntervalMs();
             result[QStringLiteral("activeSockets")] = static_cast<int>(activePackets.size());
+            result[QStringLiteral("ebpfActive")] = ebpfMonitor.isRunning();
             result[QStringLiteral("clients")] = clientsObj;
             result[QStringLiteral("filter")] = server.clientFilter(clientId).toJson();
             server.sendToClient(clientId, makeCommandAck(cmd, req, result));
@@ -435,16 +482,98 @@ int main(int argc, char *argv[])
         server.sendToClient(clientId, makeCommandError(cmd, req, QStringLiteral("Unknown command: %1").arg(cmd)));
     });
 
+    // Event: Instant outbound TCP lifecycle event from CO-RE eBPF ring buffer
+    QObject::connect(&ebpfMonitor, &EbpfMonitor::socketEventDetected,
+                     [&geoResolver, &activePackets, &emitConnectionOpen, &emitConnectionClose](const EbpfSocketEvent &evt) {
+        const QString key = evt.key();
+
+        if (evt.type == EbpfEventType::Close) {
+            emitConnectionClose(key);
+            return;
+        }
+
+        if (auto it = activePackets.find(key); it != activePackets.end()) {
+            // Already opened by SYN_SENT or Netlink: refresh state and fill unknown attribution only.
+            it.value()[QStringLiteral("state")] = evt.state;
+            if (it.value().value(QStringLiteral("pid")).toInteger(-1) <= 0 && evt.pid > 0) {
+                it.value()[QStringLiteral("pid")] = evt.pid;
+            }
+            const QString existingProc = it.value().value(QStringLiteral("process")).toString();
+            if ((existingProc.isEmpty() || existingProc == QLatin1String("unknown")) && !evt.comm.isEmpty()) {
+                it.value()[QStringLiteral("process")] = evt.comm;
+                it.value()[QStringLiteral("rawProcess")] = evt.comm;
+            }
+            return;
+        }
+
+        const GeoLocation loc = geoResolver.lookup(evt.remoteIp);
+        const QString procName = evt.comm.isEmpty() ? QStringLiteral("unknown") : evt.comm;
+
+        QJsonObject packet;
+        packet[QStringLiteral("type")] = QStringLiteral("connection_open");
+        packet[QStringLiteral("timestamp")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        packet[QStringLiteral("key")] = key;
+        packet[QStringLiteral("localIp")] = evt.localIp;
+        packet[QStringLiteral("localPort")] = evt.localPort;
+        packet[QStringLiteral("destIp")] = evt.remoteIp;
+        packet[QStringLiteral("destPort")] = evt.remotePort;
+        packet[QStringLiteral("process")] = procName;
+        packet[QStringLiteral("rawProcess")] = evt.comm;
+        packet[QStringLiteral("cmdline")] = QString();
+        packet[QStringLiteral("pid")] = evt.pid;
+        packet[QStringLiteral("state")] = evt.state;
+        packet[QStringLiteral("latitude")] = loc.latitude;
+        packet[QStringLiteral("longitude")] = loc.longitude;
+        packet[QStringLiteral("city")] = loc.city;
+        packet[QStringLiteral("country")] = loc.country;
+        packet[QStringLiteral("asn")] = static_cast<qint64>(loc.asn);
+        packet[QStringLiteral("org")] = loc.org;
+        packet[QStringLiteral("bytesSent")] = static_cast<qint64>(0);
+        packet[QStringLiteral("bytesReceived")] = static_cast<qint64>(0);
+
+        activePackets.insert(key, packet);
+
+        const QString asnLabel = (loc.asn > 0)
+            ? QStringLiteral("AS%1 %2").arg(loc.asn).arg(loc.org)
+            : QStringLiteral("Unknown ASN");
+
+        qInfo().noquote() << QString("[eBPF:%1] %2 -> %3:%4 (%5, %6) [%7]")
+            .arg(procName)
+            .arg(evt.localPort)
+            .arg(evt.remoteIp)
+            .arg(evt.remotePort)
+            .arg(loc.city.isEmpty() ? QStringLiteral("Unknown City") : loc.city)
+            .arg(loc.country.isEmpty() ? QStringLiteral("??") : loc.country)
+            .arg(asnLabel);
+
+        emitConnectionOpen(packet);
+    });
+
     // Reference captures remain valid for the entire app.exec() loop because all objects live on main().
-    // Event: New outbound external connection detected
+    // Event: New outbound external connection detected via Netlink
     QObject::connect(&monitor, &ConnectionMonitor::outboundConnectionDetected,
-                     [&server, &geoResolver, &activePackets](const HostConnection &conn) {
+                     [&geoResolver, &activePackets, &emitConnectionOpen](const HostConnection &conn) {
+        const QString key = conn.key();
+        if (auto it = activePackets.find(key); it != activePackets.end()) {
+            // Enrich existing eBPF entry with smart /proc attribution & cmdline without duplicating open.
+            it.value()[QStringLiteral("process")] = conn.processName;
+            it.value()[QStringLiteral("rawProcess")] = conn.rawProcess;
+            it.value()[QStringLiteral("cmdline")] = conn.cmdline;
+            if (conn.pid > 0) {
+                it.value()[QStringLiteral("pid")] = conn.pid;
+            }
+            it.value()[QStringLiteral("state")] = conn.state;
+            it.value()[QStringLiteral("bytesSent")] = static_cast<qint64>(conn.bytesSent);
+            it.value()[QStringLiteral("bytesReceived")] = static_cast<qint64>(conn.bytesReceived);
+            return;
+        }
+
         const GeoLocation loc = geoResolver.lookup(conn.remoteIp);
 
         QJsonObject packet;
         packet[QStringLiteral("type")] = QStringLiteral("connection_open");
         packet[QStringLiteral("timestamp")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
-        packet[QStringLiteral("key")] = conn.key();
+        packet[QStringLiteral("key")] = key;
         packet[QStringLiteral("localIp")] = conn.localIp;
         packet[QStringLiteral("localPort")] = conn.localPort;
         packet[QStringLiteral("destIp")] = conn.remoteIp;
@@ -464,7 +593,7 @@ int main(int argc, char *argv[])
         packet[QStringLiteral("bytesSent")] = static_cast<qint64>(conn.bytesSent);
         packet[QStringLiteral("bytesReceived")] = static_cast<qint64>(conn.bytesReceived);
 
-        activePackets.insert(conn.key(), packet);
+        activePackets.insert(key, packet);
 
         const QString procLabel = (!conn.rawProcess.isEmpty() && conn.rawProcess != conn.processName)
             ? QStringLiteral("%1 (via %2)").arg(conn.processName, conn.rawProcess)
@@ -483,18 +612,7 @@ int main(int argc, char *argv[])
             .arg(loc.country.isEmpty() ? QStringLiteral("??") : loc.country)
             .arg(asnLabel);
 
-        const QList<quint64> clients = server.clientIds();
-        if (clients.isEmpty()) {
-            return;
-        }
-
-        const QString serialized = QString::fromUtf8(QJsonDocument(packet).toJson(QJsonDocument::Compact));
-        for (quint64 clientId : clients) {
-            const ClientFilter filter = server.clientFilter(clientId);
-            if (TelemetryServer::matchesConnectionFilter(packet, filter)) {
-                server.sendToClient(clientId, serialized);
-            }
-        }
+        emitConnectionOpen(packet);
     });
 
     // Event: Batched real kernel byte counters and throughput rates for active sockets
@@ -578,27 +696,8 @@ int main(int argc, char *argv[])
 
     // Event: Connection terminated / closed
     QObject::connect(&monitor, &ConnectionMonitor::connectionClosed,
-                     [&server, &activePackets](const QString &connectionKey) {
-        const QJsonObject closingPacket = activePackets.take(connectionKey);
-        const QList<quint64> clients = server.clientIds();
-        if (clients.isEmpty()) {
-            return;
-        }
-
-        QJsonObject packet;
-        packet[QStringLiteral("type")] = QStringLiteral("connection_close");
-        packet[QStringLiteral("timestamp")] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
-        packet[QStringLiteral("key")] = connectionKey;
-        const QString serialized = QString::fromUtf8(QJsonDocument(packet).toJson(QJsonDocument::Compact));
-
-        for (quint64 clientId : clients) {
-            const ClientFilter filter = server.clientFilter(clientId);
-            if (filter.process.isEmpty() ||
-                closingPacket.isEmpty() ||
-                TelemetryServer::matchesConnectionFilter(closingPacket, filter)) {
-                server.sendToClient(clientId, serialized);
-            }
-        }
+                     [&emitConnectionClose](const QString &connectionKey) {
+        emitConnectionClose(connectionKey);
     });
 
     // 6. Periodic heartbeat (suppressed when no WebSocket or Unix socket clients are attached)
@@ -629,7 +728,7 @@ int main(int argc, char *argv[])
     if (signalsInstalled) {
         signalNotifier = std::make_unique<QSocketNotifier>(g_signalFds[1], QSocketNotifier::Read, &app);
         QObject::connect(signalNotifier.get(), &QSocketNotifier::activated, &app,
-                         [&app, &signalNotifier, &watchdogTimer, &heartbeatTimer, &monitor, &hostResolver, &server]() {
+                         [&app, &signalNotifier, &watchdogTimer, &heartbeatTimer, &ebpfMonitor, &monitor, &hostResolver, &server]() {
             signalNotifier->setEnabled(false);
 
             unsigned char sigByte = 0;
@@ -642,6 +741,7 @@ int main(int argc, char *argv[])
             SystemdNotifier::notifyStopping();
             watchdogTimer.stop();
             heartbeatTimer.stop();
+            ebpfMonitor.stop();
             monitor.stop();
             hostResolver.stop();
             server.stop();
@@ -651,10 +751,16 @@ int main(int argc, char *argv[])
 
     hostResolver.start();
     monitor.start();
+    if (!disableEbpf) {
+        ebpfMonitor.start();
+    } else {
+        qInfo() << "EbpfMonitor disabled via --no-ebpf; using Netlink polling only.";
+    }
 
-    const QString readyDetail = server.isLocalListening()
+    const QString ebpfTag = ebpfMonitor.isRunning() ? QStringLiteral(" [eBPF]") : QStringLiteral(" [Netlink]");
+    const QString readyDetail = (server.isLocalListening()
         ? QStringLiteral("Listening on ws://0.0.0.0:%1 and unix://%2").arg(wsPort).arg(socketPath)
-        : QStringLiteral("Listening on ws://0.0.0.0:%1").arg(wsPort);
+        : QStringLiteral("Listening on ws://0.0.0.0:%1").arg(wsPort)) + ebpfTag;
     SystemdNotifier::notifyReady(readyDetail);
 
     return app.exec();

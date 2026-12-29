@@ -359,9 +359,11 @@ int main(int argc, char *argv[])
                                     QString::number(res.value(QStringLiteral("port")).toInt()),
                                     res.value(QStringLiteral("localSocketPath")).toString(),
                                     localUp ? QStringLiteral("listening") : QStringLiteral("disabled"));
-                    out << QStringLiteral("Scan interval: %1 ms | Active sockets: %2\n")
+                    const bool ebpfActive = res.value(QStringLiteral("ebpfActive")).toBool();
+                    out << QStringLiteral("Scan interval: %1 ms | Active sockets: %2 | Capture: %3\n")
                                .arg(res.value(QStringLiteral("scanIntervalMs")).toInt())
-                               .arg(res.value(QStringLiteral("activeSockets")).toInt());
+                               .arg(res.value(QStringLiteral("activeSockets")).toInt())
+                               .arg(ebpfActive ? QStringLiteral("eBPF + Netlink") : QStringLiteral("Netlink only"));
                     out << QStringLiteral("Clients: %1 total (%2 ws, %3 local)\n")
                                .arg(clients.value(QStringLiteral("total")).toInt())
                                .arg(clients.value(QStringLiteral("webSocket")).toInt())

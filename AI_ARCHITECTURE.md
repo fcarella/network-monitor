@@ -16,6 +16,8 @@ Monorepo combining a headless **C++20 / Qt6 daemon** (`daemon/netmon-daemon/`), 
      │    ├── outboundConnectionDetected ──► GeoResolver::lookup ──► broadcast(connection_open)
      │    ├── trafficUpdated             ──► broadcast(traffic_update batch)
      │    └── connectionClosed           ──► broadcast(connection_close)
+     ├── EbpfMonitor          (CO-RE tracepoint/sock/inet_sock_set_state + bpf_ring_buffer + QSocketNotifier)
+     │    └── socketEventDetected        ──► instant connection_open / close (deduped via activePackets)
      └── QTimer heartbeat     (5000ms; suppressed when clientCount() == 0) ──► broadcast(heartbeat)
 
     cli/main.cpp (netmon-cli)
@@ -24,11 +26,11 @@ Monorepo combining a headless **C++20 / Qt6 daemon** (`daemon/netmon-daemon/`), 
           ├── tail            (live stream of connection_open / close / --json lines)
           ├── snapshot        (pre-aggregated TelemetryAiSnapshot JSON to stdout)
           ├── status          (single-line Waybar / tmux / i3 readout)
-          ├── daemon-status   (get_status control command)
+          ├── daemon-status   (get_status control command, incl. ebpfActive / capture mode)
           ├── set-interval    (set_interval control command, 100-60000 ms)
           └── probe-origin    (probe_origin control command)
 
-- **Daemon I/O:** Linux Netlink `NETLINK_SOCK_DIAG` (`AF_INET` + `AF_INET6`, `IPPROTO_TCP`, `INET_DIAG_INFO`); fallback `/proc/net/tcp` + `/proc/net/tcp6`; process attribution via POSIX `::opendir`/`::readdir`/`::readlinkat` on `/proc/<pid>/fd/*`, `/proc/<pid>/comm`, `/proc/<pid>/cmdline`, `/proc/<pid>/environ` (`FLATPAK_ID=`); HTTPS egress lookup (`ipinfo.io/json`); local MaxMind `.mmdb` mmap files; `QLocalServer` Unix socket (`/run/netmon/netmon.sock`, `WorldAccessOption`, `RuntimeDirectory=netmon`). No disk persistence.
+- **Daemon I/O:** Linux Netlink `NETLINK_SOCK_DIAG` (`AF_INET` + `AF_INET6`, `IPPROTO_TCP`, `INET_DIAG_INFO`); fallback `/proc/net/tcp` + `/proc/net/tcp6`; CO-RE eBPF `tracepoint/sock/inet_sock_set_state` + `BPF_MAP_TYPE_RINGBUF`; process attribution via POSIX `::opendir`/`::readdir`/`::readlinkat` on `/proc/<pid>/fd/*`, `/proc/<pid>/comm`, `/proc/<pid>/cmdline`, `/proc/<pid>/environ` (`FLATPAK_ID=`); HTTPS egress lookup (`ipinfo.io/json`); local MaxMind `.mmdb` mmap files; `QLocalServer` Unix socket (`/run/netmon/netmon.sock`, `WorldAccessOption`, `RuntimeDirectory=netmon`). No disk persistence.
 - **Process attribution:** Native binaries keep `comm`. Generic runtimes (`node`, `python*`, `java`, `ruby`, `perl`, `bun`, `deno`, `sh`, `bash`, `electron`) resolve via `FLATPAK_ID` suffix, `-jar`/`-m`, `/app/libexec/<app>/`, `node_modules/.bin/<tool>`, or parent dir for generic stems (`server`, `index`, `main`, `app`, `cli`, `run`, `start`, `entry`).
 
 ### Frontend (`web/src/`, Vite SPA)
@@ -60,13 +62,14 @@ WebSocket sends text frames; the Unix Domain Socket sends identical compact UTF-
 | `host_info` | `publicIp`, `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `isValid` | On origin change & unicast replayed on `clientSessionOpened` |
 | `connection_open` | `key`, `localIp`, `localPort`, `destIp`, `destPort`, `process`, `rawProcess`, `cmdline`, `pid`, `state`, `latitude`, `longitude`, `city`, `country`, `asn`, `org`, `bytesSent`, `bytesReceived` | New `ESTABLISHED`/`SYN_SENT` public TCP socket; `cmdline` capped at 240 chars; filtered per client `ClientFilter::process`; active buffer replayed unicast on connect |
 | `traffic_update` | `samples: [{ key, bytesSent, bytesReceived, bytesPerSec }]` | Emitted only when `tcpi_bytes_acked` or `tcpi_bytes_received` advances; filtered per client (`process` + `minBytesPerSec`); suppressed if `clientCount() == 0` |
-| `connection_close` | `key` | Socket absent from latest scan; filtered per client `ClientFilter::process` (ignores `minBytesPerSec`) |
+| `connection_close` | `key` | Socket absent from latest scan or closed in eBPF; filtered per client `ClientFilter::process` (ignores `minBytesPerSec`) |
 | `heartbeat` | `timestamp` | Every 5000ms while `clientCount() > 0` |
-| `command_ack` | `cmd`, `requestId?`, `ok: true`, `result?` | Unicast reply to valid inbound control command |
+| `command_ack` | `cmd`, `requestId?`, `ok: true`, `result?` | Unicast reply to valid inbound control command (`get_status` includes `ebpfActive`) |
 | `command_error` | `cmd?`, `requestId?`, `ok: false`, `error` | Unicast reply to malformed or invalid inbound control command |
 
 ### Key C++ APIs (`daemon/netmon-daemon/src/`)
 - `ConnectionMonitor(int scanIntervalMs = 1000, QObject *parent = nullptr)`: `start()`, `stop()`, `scanIntervalMs()`, `setScanIntervalMs(int)` (clamped `100–60000` ms, reschedules active timer immediately), statics `normalizeAddress()`, `isPublicRoutable()`, `deriveProcessName()`.
+- `EbpfMonitor(QObject *parent = nullptr)`: `start()`, `stop()`, `isRunning()`, `lastError()`, static `parseRawEvent(const netmon_sock_event &)`. Consumes `bpf/netmon_sock.bpf.c` via build-time `netmon_sock.skel.h`; gracefully returns `false` without `CAP_BPF`.
 - `GeoResolver(cityDbPath = "/usr/share/GeoIP/GeoLite2-City.mmdb", asnDbPath = "/usr/share/GeoIP/GeoLite2-ASN.mmdb")`: `isLoaded()`, `isAsnLoaded()`, `lookup(ip) const`. City & ASN degrade independently.
 - `HostOriginResolver(const GeoResolver &, int refreshIntervalMs = 60000, QObject *parent = nullptr)`: `start()`, `stop()`, `refreshNow()`, `currentOrigin()`. Note: `probeEndpoint(int)` is declared in `.h` but unimplemented.
 - `TelemetryServer(quint16 port = 8080, const QString &localSocketPath = QString(), QObject *parent = nullptr)` (+ 2-arg `(port, parent)` overload): `setLocalSocketPath()`, `localSocketPath()`, `isLocalListening()`, `start()`, `stop()`, `broadcast(QJsonObject|QString)`, `setClientFilter()`, `clearClientFilter()`, `clientFilter()`, `matchesConnectionFilter()`, `clientIds()`, `port()`, `clientCount()` (WS + local), `webSocketClientCount()`, `localClientCount()`, `sendToClient()`, signals `clientMessageReceived` & `messageReceived`.
@@ -89,6 +92,7 @@ WebSocket sends text frames; the Unix Domain Socket sends identical compact UTF-
 - **Single-threaded daemon (no mutexes):** `TelemetryServer::m_clients`, `TelemetryServer::m_localClients`, `TelemetryServer::m_clientFilters`, `ConnectionMonitor::m_activeConnections`, etc., are unguarded; all signals/timers must stay on the `QCoreApplication` thread. `m_clientFilters` entries are removed on client disconnect and cleared in `stop()`.
 - **Destruction order:** `GeoResolver` must outlive `HostOriginResolver` (declared earlier in `main.cpp`). `GeoResolver` deletes copy/move to prevent double `MMDB_close()`.
 - **Signal teardown:** `TelemetryServer::stop()` moves `m_clients` and `m_localClients` out via `std::exchange` and calls `disconnect()` before `close()`/`abort()`/`deleteLater()` to stop re-entrant mutation. In `netmon-cli`, `socket.isOpen()` guards `drainSocket()` and `socket.blockSignals(true)` precedes `abort()` on `SIGINT`/`SIGTERM`.
+- **eBPF ownership, softirq attribution & ephemeral port guard:** `bpf/netmon_sock.bpf.c` records `skaddr -> { pid, comm }` in `inflight_socks` during `TCP_SYN_SENT` (process context), suppresses ring-buffer emission when `ctx->sport == 0` (ephemeral port not yet assigned, avoiding `:0` ghost entries), carries the saved owner to `TCP_ESTABLISHED` (softirq), and deletes on `TCP_CLOSE`. In `EbpfMonitor`, destruction order is strictly `m_notifier -> m_ringBuf -> m_skel`. `CMakeLists.txt` compiles `vmlinux.h` with `-isystem` so clang 22 ignores forward-declaration warnings in generated kernel 7.3 BTF headers.
 - **Unix socket startup & permissions:** `TelemetryServer::startLocalServer()` probes any existing socket before calling `QLocalServer::removeServer()`, binds with `QLocalServer::WorldAccessOption` so local users can run `netmon-cli` when `netmon-daemon-fc` runs under `DynamicUser=yes`, and logs a non-fatal warning on unprivileged manual runs without `/run/netmon` write access (passing `--socket none` disables it explicitly).
 - **QJsonValue signedness:** Cast `quint32`/`quint64` (`asn`, `bytesSent`, `bytesReceived`) to `qint64` when building `QJsonObject`.
 - **POSIX & kernel workarounds (`ConnectionMonitor.cpp`):**
@@ -109,12 +113,12 @@ WebSocket sends text frames; the Unix Domain Socket sends identical compact UTF-
 ## 4. Build, Test, Run & Configuration
 
 ### Fedora 44+ Dependencies
-`sudo dnf install qt6-qtbase-devel qt6-qtwebsockets-devel libmaxminddb-devel geolite2-city geolite2-asn cmake ninja-build gcc-c++ ollama`
+`sudo dnf install qt6-qtbase-devel qt6-qtwebsockets-devel libmaxminddb-devel geolite2-city geolite2-asn libbpf-devel bpftool clang llvm elfutils-libelf-devel zlib-devel cmake ninja-build gcc-c++ ollama`
 
 ### Daemon & CLI (`daemon/netmon-daemon/`)
 - Build: `cmake -B build -G Ninja && cmake --build build` (`CMakeLists.txt` auto-symlinks `build/compile_commands.json` -> daemon root for `clangd`).
-- Test: `ctest --test-dir build --output-on-failure` (`ConnectionMonitorTest`, `GeoAndServerTest`, `CliModelTest`).
-- Install & Run: `sudo cmake --install build --prefix /usr/local` installs both `netmon-daemon-fc` and `netmon-cli`; `systemctl enable --now netmon-daemon-fc.service` binds `ws://0.0.0.0:8080` and `unix:///run/netmon/netmon.sock` (`RuntimeDirectory=netmon`). For unprivileged local testing, pass `--socket /tmp/netmon.sock` (or `--socket none`). Check port conflicts with `ss -tulpn | grep 8080`.
+- Test: `ctest --test-dir build --output-on-failure` (`ConnectionMonitorTest`, `GeoAndServerTest`, `CliModelTest`, `EbpfMonitorTest`).
+- Install & Run: `sudo cmake --install build --prefix /usr/local` installs both `netmon-daemon-fc` and `netmon-cli`; `systemctl enable --now netmon-daemon-fc.service` binds `ws://0.0.0.0:8080` and `unix:///run/netmon/netmon.sock` (`RuntimeDirectory=netmon`). For unprivileged local testing, pass `--socket /tmp/netmon.sock` (or `--socket none`) and `--no-ebpf` if desired. Check port conflicts with `ss -tulpn | grep 8080`.
 - CLI usage: `netmon-cli status`, `netmon-cli tail [--process <name>] [--min-rate <B/s>]`, `netmon-cli top [--process <name>] [--min-rate <B/s>]`, `netmon-cli snapshot --pretty | jq .`, `netmon-cli daemon-status [--pretty]`, `netmon-cli set-interval <ms>`, `netmon-cli probe-origin` (respects `--socket` and `$NETMON_SOCKET`).
 
 ### Frontend (`web/`)

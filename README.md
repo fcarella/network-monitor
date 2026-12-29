@@ -20,6 +20,12 @@ sudo dnf install -y \
   cmake \
   ninja-build \
   gcc-c++ \
+  libbpf-devel \
+  bpftool \
+  clang \
+  llvm \
+  elfutils-libelf-devel \
+  zlib-devel \
   nodejs \
   npm
 ```
@@ -177,17 +183,18 @@ Arcs and landing points are graded by combined real-time throughput (`80%`) and 
 ## Architecture & Repository Layout
 
 ```text
-Linux Kernel (NETLINK_SOCK_DIAG + tcp_info / /proc/<pid>/*)
+Linux Kernel (NETLINK_SOCK_DIAG + tcp_info / eBPF tracepoint / /proc/<pid>/*)
    │
    ▼
 netmon-daemon-fc (C++20 / Qt6 single-threaded event loop)
    ├── GeoResolver         (RAII mmap: GeoLite2-City.mmdb + GeoLite2-ASN.mmdb)
    ├── HostOriginResolver  (60s ipinfo.io/json exit probe -> GeoResolver fallback)
    ├── ConnectionMonitor   (IPv4/IPv6 Netlink + /proc fallback + ::opendir/::readlinkat)
+   ├── EbpfMonitor         (CO-RE tracepoint/sock/inet_sock_set_state + bpf_ring_buffer)
    ├── SystemdNotifier     (POSIX $NOTIFY_SOCKET: READY=1, WATCHDOG=1, STOPPING=1)
    └── TelemetryServer     (ws://0.0.0.0:8080 + unix:///run/netmon/netmon.sock + replay)
    │
-   ├──► Unix Domain Socket NDJSON ──► netmon-cli (top | tail | snapshot | status)
+   ├──► Unix Domain Socket NDJSON ──► netmon-cli (top | tail | snapshot | status | daemon-status)
    │
    └──► WebSocket JSON ──► React 19 + TypeScript SPA (web/)
          ├── useNetworkTelemetry (reconnect, 3s decay, 2.5s rate expiry, trunking, solo/mute, freeze buffer)
@@ -198,10 +205,11 @@ netmon-daemon-fc (C++20 / Qt6 single-threaded event loop)
 
 ```text
 network-monitor/
-├── daemon/netmon-daemon/       # C++20 / Qt6 daemon, CLI & CTest suites
+├── daemon/netmon-daemon/       # C++20 / Qt6 daemon, CLI, eBPF & CTest suites
+│   ├── bpf/                    # CO-RE eBPF program (netmon_sock.bpf.c) & shared ABI header
 │   ├── src/                    # Daemon implementation & headers
 │   │   └── cli/                # netmon-cli & CliTelemetryModel
-│   ├── tests/                  # QtTest suites (ConnectionMonitorTest, GeoAndServerTest, CliModelTest)
+│   ├── tests/                  # QtTest suites (ConnectionMonitorTest, GeoAndServerTest, CliModelTest, EbpfMonitorTest)
 │   ├── systemd/                # Hardened netmon-daemon-fc.service unit
 │   └── scripts/                # Numbered reproducible build/update scripts
 ├── web/                        # Vite + React + TypeScript + globe.gl SPA
@@ -233,6 +241,7 @@ netmon-daemon-fc [options]
   -s, --socket <path>     Unix Domain Socket path ("none" to disable, default: /run/netmon/netmon.sock)
       --city-db <path>    Path to GeoLite2-City.mmdb (default: /usr/share/GeoIP/GeoLite2-City.mmdb)
       --asn-db <path>     Path to GeoLite2-ASN.mmdb  (default: /usr/share/GeoIP/GeoLite2-ASN.mmdb)
+      --no-ebpf           Disable CO-RE eBPF tracepoint monitor and use Netlink polling only
   -h, --help              Show CLI help
   -v, --version           Show version
 ```
@@ -254,6 +263,7 @@ sudo systemctl restart netmon-daemon-fc.service
 `systemd/netmon-daemon-fc.service` runs as a non-root dynamic UID (`DynamicUser=yes`) with `Type=notify`, `WatchdogSec=30s`, `RuntimeDirectory=netmon` (`/run/netmon`), `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, and scoped ambient capabilities:
 - `CAP_NET_ADMIN` — kernel Netlink diagnostics
 - `CAP_SYS_PTRACE` & `CAP_DAC_READ_SEARCH` — cross-UID `/proc/<pid>/fd`, `cmdline`, and `environ` attribution so desktop apps (`chrome`, `firefox`, Flatpak `stremio`, `code`) resolve without running the daemon as `root`.
+- `CAP_BPF` & `CAP_PERFMON` (plus `SystemCallFilter=@system-service bpf perf_event_open`) — CO-RE eBPF `tracepoint/sock/inet_sock_set_state` ring-buffer capture for sub-second outbound TCP connections.
 
 ### Remote LAN Viewing (`firewalld`)
 
@@ -288,7 +298,7 @@ sudo firewall-cmd --reload
 | `clear_filter` | `{ replay? }` | Clear the requesting client's server-side filter |
 | `set_interval` | `{ scanIntervalMs }` (`100–60000`) | Dynamically update the daemon's socket scan interval |
 | `probe_origin` | *(none)* | Trigger an immediate `HostOriginResolver` egress IP/GeoIP refresh |
-| `get_status` | *(none)* | Return version, ports, socket path, scan interval, active sockets, client counts, and caller filter |
+| `get_status` | *(none)* | Return version, ports, socket path, scan interval, active sockets, `ebpfActive`, client counts, and caller filter |
 
 ---
 
@@ -307,6 +317,7 @@ Suites:
 - `ConnectionMonitorTest`: IPv4/IPv6 normalization, public-route filtering, smart process attribution, `/proc/net/tcp{,6}` fixture parsing, and socket reconciliation signals.
 - `GeoAndServerTest`: MaxMind missing-DB degradation, system `.mmdb` lookup, `TelemetryServer` unicast/broadcast WebSocket + Unix Domain Socket session lifecycle, per-client `ClientFilter` storage/matching/cleanup, `clientMessageReceived`, and `ConnectionMonitor::setScanIntervalMs` clamping.
 - `CliModelTest`: `netmon-cli` port classification, tail line formatting, NDJSON ingestion, weighted Top Talkers ranking, and `TelemetryAiSnapshot` generation.
+- `EbpfMonitorTest`: raw BPF ring-buffer event parsing, IPv4/IPv6 normalization, public-route filtering, and canonical key formatting.
 
 ### Frontend (`Vitest` + `oxlint` + TypeScript)
 

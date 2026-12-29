@@ -1,6 +1,6 @@
 # Network Monitor — Roadmap
 
-**Last Update:** 2026-12-28 15:03 EST
+**Last Update:** 2026-12-29 08:06 EST
 
 Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on Fedora with a **React + TypeScript + WebGL (`globe.gl`)** frontend and a local **C++20 / Qt6 terminal CLI (`netmon-cli`)**.
 
@@ -54,7 +54,7 @@ Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on
 - [x] Replace simulated frontend byte growth with real socket counters via Linux Netlink `NETLINK_SOCK_DIAG` / `tcp_info` (`tcpi_bytes_acked`, `tcpi_bytes_received`) with `/proc/net/tcp` fallback
 - [x] Emit periodic batched `traffic_update` frames with `bytesSent`, `bytesReceived`, and `bytesPerSec` for active sockets
 - [x] Drive arc stroke width, thermal color, tooltips, and live `THROUGHPUT` readouts from real Netlink throughput (with 2.5s idle-rate expiration)
-- [ ] Keep `ConnectionMonitor` polling interval tuned (e.g., 250–500ms) or transition to event-driven eBPF (`libbpf`) — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md) for RFC & tracepoint spec*
+- [x] Event-driven CO-RE eBPF (`libbpf` + `tracepoint/sock/inet_sock_set_state` + `bpf_ring_buffer`) via `EbpfMonitor` with `inflight_socks` owner attribution, `sport == 0` guard, `--no-ebpf` fallback, and Netlink `tcp_info` throughput pairing
 
 ### Coverage & Accuracy
 - [x] Dual-stack IPv6 monitoring via `AF_INET6` Netlink `SOCK_DIAG` (and `/proc/net/tcp6` fallback), IPv4-mapped normalization (`::ffff:x.x.x.x`), bracketed `[ip]:port` keys, and global unicast (`2000::/3`) filtering
@@ -87,15 +87,16 @@ Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on
 - [x] Unix Domain Socket (`/run/netmon/netmon.sock`) for local CLI consumers (`top`, `tail`, `snapshot`, `status`) — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
 - [x] Graceful shutdown via POSIX `SIGINT`/`SIGTERM` handling
 - [x] Configurable port, scan interval, socket path, and DB paths via CLI flags (`--port`, `--interval`, `--socket`, `--city-db`, `--asn-db`) and `/etc/sysconfig/netmon-daemon-fc`
+- [x] Optional `--no-ebpf` CLI flag to force Netlink-only polling
 
 ---
 
 ## Phase 3 — Production Hardening & LAN-Wide Visibility
 
 ### Linux / Fedora Packaging
-- [x] `systemd` unit (`netmon-daemon-fc.service`: `Type=notify`, `$NOTIFY_SOCKET` `sd_notify`, `WatchdogSec=30s`, `RuntimeDirectory=netmon`, `DynamicUser=yes`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, `AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH`)
+- [x] `systemd` unit (`netmon-daemon-fc.service`: `Type=notify`, `$NOTIFY_SOCKET` `sd_notify`, `WatchdogSec=30s`, `RuntimeDirectory=netmon`, `DynamicUser=yes`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, `AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_BPF CAP_PERFMON`, `SystemCallFilter=@system-service bpf perf_event_open`)
 - [ ] Optional TLS (`wss://`) and static asset serving for remote LAN viewing
-- [x] Unit tests: CTest (`ConnectionMonitorTest`, `GeoAndServerTest`, `CliModelTest`) and Vitest (23 tests across 3 suites: trunking/decay, triage/ports/mute/beaconing, and Ollama streaming client)
+- [x] Unit tests: CTest (`ConnectionMonitorTest`, `GeoAndServerTest`, `CliModelTest`, `EbpfMonitorTest`) and Vitest (23 tests across 3 suites: trunking/decay, triage/ports/mute/beaconing, and Ollama streaming client)
 
 ### Whole-Network / Gateway Monitoring (Chromecast, TVs, IoT)
 - [ ] Support router/gateway ingestion (`nf_conntrack` on Linux router, NetFlow/IPFIX/sFlow, or SPAN/mirrored port)
