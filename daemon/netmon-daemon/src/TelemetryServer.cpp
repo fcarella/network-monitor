@@ -1,16 +1,57 @@
 /**
  * @file TelemetryServer.cpp
- * @brief Implementation of TelemetryServer. See TelemetryServer.h for API and threading contracts.
+ * @brief Implementation of TlsConfig::loadSslConfiguration and TelemetryServer.
  */
 #include "TelemetryServer.h"
 
 #include <QDebug>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QJsonDocument>
+#include <QSslCertificate>
+#include <QSslKey>
 #include <QVariant>
 #include <utility>
+
+bool TlsConfig::loadSslConfiguration(QSslConfiguration &outConfig, QString &outError) const
+{
+    if (!isComplete()) {
+        outError = QStringLiteral("Both --tls-cert and --tls-key must be provided together.");
+        return false;
+    }
+
+    const QList<QSslCertificate> certs = QSslCertificate::fromPath(certPath, QSsl::Pem);
+    if (certs.isEmpty()) {
+        outError = QStringLiteral("Failed to load PEM certificate(s) from %1").arg(certPath);
+        return false;
+    }
+
+    QFile keyFile(keyPath);
+    if (!keyFile.open(QIODevice::ReadOnly)) {
+        outError = QStringLiteral("Failed to open TLS private key %1: %2")
+                       .arg(keyPath, keyFile.errorString());
+        return false;
+    }
+
+    QSslKey key(&keyFile, QSsl::Rsa, QSsl::Pem);
+    if (key.isNull()) {
+        keyFile.seek(0);
+        key = QSslKey(&keyFile, QSsl::Ec, QSsl::Pem);
+    }
+    if (key.isNull()) {
+        outError = QStringLiteral("Failed to parse PEM private key (RSA/EC) from %1").arg(keyPath);
+        return false;
+    }
+
+    QSslConfiguration config = QSslConfiguration::defaultConfiguration();
+    config.setProtocol(QSsl::TlsV1_2OrLater);
+    config.setLocalCertificateChain(certs);
+    config.setPrivateKey(key);
+    outConfig = config;
+    return true;
+}
 
 TelemetryServer::TelemetryServer(quint16 port, QObject *parent)
     : TelemetryServer(port, QString(), parent)
@@ -21,14 +62,8 @@ TelemetryServer::TelemetryServer(quint16 port, const QString &localSocketPath, Q
     : QObject(parent),
       m_port(port),
       m_localSocketPath(localSocketPath.trimmed()),
-      m_server(std::make_unique<QWebSocketServer>(
-          QStringLiteral("Netmon Telemetry Server"),
-          QWebSocketServer::NonSecureMode,
-          this)),
       m_localServer(std::make_unique<QLocalServer>(this))
 {
-    connect(m_server.get(), &QWebSocketServer::newConnection,
-            this, &TelemetryServer::onNewConnection);
     connect(m_localServer.get(), &QLocalServer::newConnection,
             this, &TelemetryServer::onNewLocalConnection);
 }
@@ -43,6 +78,12 @@ void TelemetryServer::setLocalSocketPath(const QString &path)
     m_localSocketPath = path.trimmed();
 }
 
+void TelemetryServer::setTlsConfig(const TlsConfig &config)
+{
+    m_tlsConfig.certPath = config.certPath.trimmed();
+    m_tlsConfig.keyPath = config.keyPath.trimmed();
+}
+
 bool TelemetryServer::isLocalListening() const
 {
     return m_localServer && m_localServer->isListening();
@@ -50,13 +91,45 @@ bool TelemetryServer::isLocalListening() const
 
 bool TelemetryServer::start()
 {
+    m_tlsEnabled = false;
+
+    if (m_tlsConfig.isConfigured()) {
+        QSslConfiguration sslConfig;
+        QString sslErr;
+        if (!m_tlsConfig.loadSslConfiguration(sslConfig, sslErr)) {
+            qCritical() << "TelemetryServer TLS configuration error:" << sslErr;
+            return false;
+        }
+
+        m_server = std::make_unique<QWebSocketServer>(
+            QStringLiteral("Netmon Telemetry Server"),
+            QWebSocketServer::SecureMode,
+            this);
+        m_server->setSslConfiguration(sslConfig);
+        connect(m_server.get(), &QWebSocketServer::sslErrors,
+                this, &TelemetryServer::onServerSslErrors);
+        m_tlsEnabled = true;
+    } else {
+        m_server = std::make_unique<QWebSocketServer>(
+            QStringLiteral("Netmon Telemetry Server"),
+            QWebSocketServer::NonSecureMode,
+            this);
+    }
+
+    connect(m_server.get(), &QWebSocketServer::newConnection,
+            this, &TelemetryServer::onNewConnection);
+
     if (!m_server->listen(QHostAddress::Any, m_port)) {
         qCritical() << "TelemetryServer failed to bind on port" << m_port
                     << ":" << m_server->errorString();
+        m_tlsEnabled = false;
+        m_server.reset();
         return false;
     }
 
-    qInfo() << "TelemetryServer listening on ws://0.0.0.0:" << m_port;
+    qInfo().noquote() << QString("TelemetryServer listening on %1://0.0.0.0:%2")
+                             .arg(wsScheme())
+                             .arg(m_port);
 
     if (!m_localSocketPath.isEmpty()) {
         startLocalServer();
@@ -106,6 +179,8 @@ bool TelemetryServer::startLocalServer()
 
 void TelemetryServer::stop()
 {
+    m_tlsEnabled = false;
+
     if (m_server && m_server->isListening()) {
         m_server->close();
     }
@@ -257,6 +332,13 @@ QList<quint64> TelemetryServer::clientIds() const
         ids.append(it.key());
     }
     return ids;
+}
+
+void TelemetryServer::onServerSslErrors(const QList<QSslError> &errors)
+{
+    for (const QSslError &err : errors) {
+        qWarning() << "TelemetryServer TLS error:" << err.errorString();
+    }
 }
 
 void TelemetryServer::onNewConnection()

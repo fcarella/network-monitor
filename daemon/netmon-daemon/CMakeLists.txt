@@ -65,6 +65,8 @@ qt_standard_project_setup()
 add_library(netmon-core STATIC
     src/TelemetryServer.h
     src/TelemetryServer.cpp
+    src/StaticAssetServer.h
+    src/StaticAssetServer.cpp
     src/GeoResolver.h
     src/GeoResolver.cpp
     src/ConnectionMonitor.h
@@ -165,6 +167,15 @@ if(BUILD_TESTING)
         Qt6::Test
     )
     add_test(NAME EbpfMonitorTest COMMAND test_ebpf_monitor)
+
+    add_executable(test_tls_and_static_server
+        tests/TestTlsAndStaticServer.cpp
+    )
+    target_link_libraries(test_tls_and_static_server PRIVATE
+        netmon-core
+        Qt6::Test
+    )
+    add_test(NAME TlsAndStaticServerTest COMMAND test_tls_and_static_server)
 endif()
 
 # Keep compile_commands.json symlinked in root so language servers never break

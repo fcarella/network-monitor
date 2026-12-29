@@ -1,7 +1,7 @@
 /**
  * @file TelemetryServer.h
- * @brief Non-blocking WebSocket and Unix Domain Socket server broadcasting and
- *        unicasting JSON telemetry frames with per-client subscription filters.
+ * @brief Non-blocking WebSocket (ws:// or wss://) and Unix Domain Socket server
+ *        broadcasting and unicasting JSON telemetry frames with per-client filters.
  */
 #pragma once
 
@@ -12,10 +12,35 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QObject>
+#include <QSslConfiguration>
+#include <QSslError>
 #include <QString>
 #include <QWebSocket>
 #include <QWebSocketServer>
 #include <memory>
+
+/**
+ * @brief Optional PEM certificate and private key configuration shared by
+ *        @c TelemetryServer (@c wss://) and @c StaticAssetServer (@c https://).
+ */
+struct TlsConfig {
+    QString certPath; ///< Path to PEM certificate or fullchain file.
+    QString keyPath;  ///< Path to PEM private key file (RSA or EC).
+
+    [[nodiscard]] bool isConfigured() const {
+        return !certPath.isEmpty() || !keyPath.isEmpty();
+    }
+
+    [[nodiscard]] bool isComplete() const {
+        return !certPath.isEmpty() && !keyPath.isEmpty();
+    }
+
+    /**
+     * @brief Loads and validates PEM certificate chain and private key into @p outConfig.
+     * @return True on success; false with a descriptive @p outError otherwise.
+     */
+    [[nodiscard]] bool loadSslConfiguration(QSslConfiguration &outConfig, QString &outError) const;
+};
 
 /**
  * @brief Per-client server-side subscription filter configured via inbound @c set_filter commands.
@@ -41,11 +66,9 @@ struct ClientFilter {
 };
 
 /**
- * @brief Manages WebSocket (@c ws://) and local Unix Domain Socket (@c unix://) client
- *        sessions, per-client subscription filters, and telemetry distribution.
+ * @brief Manages WebSocket (@c ws:// or @c wss://) and local Unix Domain Socket (@c unix://)
+ *        client sessions, per-client subscription filters, and telemetry distribution.
  *
- * WebSocket frames use @c QWebSocketServer::NonSecureMode bound to @c QHostAddress::Any.
- * Unix Domain Socket frames use compact line-delimited UTF-8 JSON (NDJSON).
  * Must be driven from a single Qt event-loop thread (@c m_clients, @c m_localClients,
  * and @c m_clientFilters are not mutex-guarded). Client sockets are scheduled for deletion
  * via @c deleteLater().
@@ -71,7 +94,16 @@ public:
     /** @brief Returns the configured Unix Domain Socket path (empty if disabled). */
     [[nodiscard]] QString localSocketPath() const { return m_localSocketPath; }
 
-    /** @brief Starts WebSocket listening (fatal on failure) and optional Unix socket listening. */
+    /** @brief Configures optional PEM TLS credentials prior to @c start() to enable @c wss://. */
+    void setTlsConfig(const TlsConfig &config);
+    /** @brief Returns true when WebSocket listening is configured and active with TLS (@c wss://). */
+    [[nodiscard]] bool isTlsEnabled() const { return m_tlsEnabled; }
+    /** @brief Returns @c "wss" when TLS is active, otherwise @c "ws". */
+    [[nodiscard]] QString wsScheme() const {
+        return m_tlsEnabled ? QStringLiteral("wss") : QStringLiteral("ws");
+    }
+
+    /** @brief Starts WebSocket listening (fatal on failure, incl. invalid TLS) and optional Unix socket listening. */
     bool start();
     /** @brief Closes listeners, removes the Unix socket file if bound, and disconnects all clients. */
     void stop();
@@ -130,6 +162,7 @@ private slots:
     void onNewConnection();
     void onTextMessageReceived(const QString &message);
     void onClientDisconnected();
+    void onServerSslErrors(const QList<QSslError> &errors);
     void onNewLocalConnection();
     void onLocalReadyRead();
     void onLocalClientDisconnected();
@@ -139,8 +172,10 @@ private:
 
     quint16 m_port;
     QString m_localSocketPath;
+    TlsConfig m_tlsConfig;
+    bool m_tlsEnabled{false};
     quint64 m_nextClientId{1};
-    std::unique_ptr<QWebSocketServer> m_server;     ///< Parented to @c this; unique_ptr ensures deterministic teardown.
+    std::unique_ptr<QWebSocketServer> m_server;     ///< Created on @c start() with NonSecureMode or SecureMode.
     std::unique_ptr<QLocalServer> m_localServer;    ///< Optional Unix Domain Socket listener for local CLI tools.
     QHash<quint64, QWebSocket *> m_clients;         ///< WebSocket clients keyed by opaque clientId.
     QHash<quint64, QLocalSocket *> m_localClients;  ///< Unix socket clients keyed by opaque clientId.

@@ -1,6 +1,6 @@
 # Network Monitor — Roadmap
 
-**Last Update:** 2026-12-29 08:06 EST
+**Last Update:** 2026-12-29 13:11 EST
 
 Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on Fedora with a **React + TypeScript + WebGL (`globe.gl`)** frontend and a local **C++20 / Qt6 terminal CLI (`netmon-cli`)**.
 
@@ -17,7 +17,7 @@ Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on
 - [x] Comprehensive root `README.md` (Quick Start, UI controls, `netmon-cli`, architecture, CLI/`systemd`, local AI setup, protocol, tests, and troubleshooting)
 
 ### Daemon (`daemon/netmon-daemon/`)
-- [x] `TelemetryServer`: non-blocking `QWebSocketServer` (`ws://0.0.0.0:8080`) + `QLocalServer` NDJSON IPC (`unix:///run/netmon/netmon.sock`) with per-client `ClientFilter` subscriptions
+- [x] `TelemetryServer`: non-blocking `QWebSocketServer` (`ws://` or `wss://` on `0.0.0.0:8080`) + `QLocalServer` NDJSON IPC (`unix:///run/netmon/netmon.sock`) with per-client `ClientFilter` subscriptions
 - [x] `ConnectionMonitor`: `/proc/net/tcp` scanner filtering loopback, link-local, multicast, RFC 1918, and CGNAT
 - [x] POSIX `::opendir`/`::readdir`/`::readlinkat` inode-to-PID resolution (immune to Qt `QDir::AllEntries` filtering of `S_IFSOCK` links across UIDs)
 - [x] `GeoResolver`: RAII memory-mapped `libmaxminddb` wrapper loading `GeoLite2-City.mmdb` and `GeoLite2-ASN.mmdb`
@@ -83,11 +83,11 @@ Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on
 
 ### Daemon Service Enhancements
 - [x] In-memory active-socket replay buffer unicast to newly connected clients (no empty globe on page open)
-- [x] Inbound WebSocket & IPC control messages (`set_filter`, `clear_filter`, `set_interval`, `probe_origin`, `get_status`) with per-client server-side filtering and `command_ack` / `command_error` replies — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
+- [x] Inbound WebSocket & IPC control messages (`set_filter`, `clear_filter`, `set_interval`, `probe_origin`, `get_status`) with per-client server-side filtering, `command_ack` / `command_error` replies, and React `DAEMON` control popover — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
 - [x] Unix Domain Socket (`/run/netmon/netmon.sock`) for local CLI consumers (`top`, `tail`, `snapshot`, `status`) — *see [DAEMON_EVOLUTION.md](docs/DAEMON_EVOLUTION.md)*
 - [x] Graceful shutdown via POSIX `SIGINT`/`SIGTERM` handling
 - [x] Configurable port, scan interval, socket path, and DB paths via CLI flags (`--port`, `--interval`, `--socket`, `--city-db`, `--asn-db`) and `/etc/sysconfig/netmon-daemon-fc`
-- [x] Optional `--no-ebpf` CLI flag to force Netlink-only polling
+- [x] Optional `--no-ebpf`, `--tls-cert`, `--tls-key`, `--web-root`, and `--http-port` CLI flags
 
 ---
 
@@ -95,8 +95,8 @@ Dual-mode network monitoring tool combining a headless **C++20 / Qt6 daemon** on
 
 ### Linux / Fedora Packaging
 - [x] `systemd` unit (`netmon-daemon-fc.service`: `Type=notify`, `$NOTIFY_SOCKET` `sd_notify`, `WatchdogSec=30s`, `RuntimeDirectory=netmon`, `DynamicUser=yes`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, `AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_BPF CAP_PERFMON`, `SystemCallFilter=@system-service bpf perf_event_open`)
-- [ ] Optional TLS (`wss://`) and static asset serving for remote LAN viewing
-- [x] Unit tests: CTest (`ConnectionMonitorTest`, `GeoAndServerTest`, `CliModelTest`, `EbpfMonitorTest`) and Vitest (23 tests across 3 suites: trunking/decay, triage/ports/mute/beaconing, and Ollama streaming client)
+- [x] Optional TLS (`wss://` / `https://`) and static SPA serving (`StaticAssetServer`) for remote LAN viewing
+- [x] Unit tests: CTest (`ConnectionMonitorTest`, `GeoAndServerTest`, `CliModelTest`, `EbpfMonitorTest`, `TlsAndStaticServerTest`) and Vitest (23 tests across 3 suites: trunking/decay, triage/ports/mute/beaconing, and Ollama streaming client)
 
 ### Whole-Network / Gateway Monitoring (Chromecast, TVs, IoT)
 - [ ] Support router/gateway ingestion (`nf_conntrack` on Linux router, NetFlow/IPFIX/sFlow, or SPAN/mirrored port)

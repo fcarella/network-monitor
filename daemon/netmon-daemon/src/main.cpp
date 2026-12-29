@@ -1,6 +1,7 @@
 /**
  * @file main.cpp
- * @brief Entry point wiring CLI configuration, GeoResolver, HostOriginResolver, TelemetryServer,
+ * @brief Entry point wiring CLI configuration, GeoResolver, HostOriginResolver, TelemetryServer
+ *        (ws:// or wss:// + Unix Domain Socket), optional StaticAssetServer (http:// or https://),
  *        ConnectionMonitor, EbpfMonitor (CO-RE tracepoint ring buffer with graceful Netlink fallback),
  *        active-socket replay, bi-directional control commands, per-client server-side filtering,
  *        systemd readiness/watchdog, and SIGINT/SIGTERM shutdown.
@@ -34,6 +35,7 @@
 #include "EbpfMonitor.h"
 #include "GeoResolver.h"
 #include "HostOriginResolver.h"
+#include "StaticAssetServer.h"
 #include "SystemdNotifier.h"
 #include "TelemetryServer.h"
 
@@ -128,7 +130,7 @@ int main(int argc, char *argv[])
 
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("netmon-daemon-fc"));
-    app.setApplicationVersion(QStringLiteral("0.8.0"));
+    app.setApplicationVersion(QStringLiteral("0.9.0"));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(
@@ -171,6 +173,26 @@ int main(int argc, char *argv[])
         QStringLiteral("no-ebpf"),
         QStringLiteral("Disable eBPF tracepoint monitoring and use Netlink polling only.")
     );
+    const QCommandLineOption tlsCertOpt(
+        QStringLiteral("tls-cert"),
+        QStringLiteral("Path to PEM TLS certificate (enables wss:// and https:// with --tls-key)."),
+        QStringLiteral("path")
+    );
+    const QCommandLineOption tlsKeyOpt(
+        QStringLiteral("tls-key"),
+        QStringLiteral("Path to PEM TLS private key (RSA or EC)."),
+        QStringLiteral("path")
+    );
+    const QCommandLineOption webRootOpt(
+        QStringLiteral("web-root"),
+        QStringLiteral("Directory of built static frontend assets (e.g. web/dist) to serve."),
+        QStringLiteral("path")
+    );
+    const QCommandLineOption httpPortOpt(
+        QStringLiteral("http-port"),
+        QStringLiteral("Listen port for --web-root static server (default: 8443 with TLS, 8081 without)."),
+        QStringLiteral("port")
+    );
 
     parser.addOption(portOpt);
     parser.addOption(intervalOpt);
@@ -178,6 +200,10 @@ int main(int argc, char *argv[])
     parser.addOption(cityDbOpt);
     parser.addOption(asnDbOpt);
     parser.addOption(noEbpfOpt);
+    parser.addOption(tlsCertOpt);
+    parser.addOption(tlsKeyOpt);
+    parser.addOption(webRootOpt);
+    parser.addOption(httpPortOpt);
     parser.process(app);
 
     bool okPort = false;
@@ -193,6 +219,26 @@ int main(int argc, char *argv[])
         qCritical() << "Invalid --interval value:" << parser.value(intervalOpt)
                     << "(expected 100-60000 ms)";
         return 1;
+    }
+
+    TlsConfig tlsConfig;
+    tlsConfig.certPath = parser.value(tlsCertOpt).trimmed();
+    tlsConfig.keyPath = parser.value(tlsKeyOpt).trimmed();
+    if (tlsConfig.isConfigured() && !tlsConfig.isComplete()) {
+        qCritical() << "Invalid TLS configuration: both --tls-cert and --tls-key must be specified together.";
+        return 1;
+    }
+
+    const QString webRoot = parser.value(webRootOpt).trimmed();
+    quint16 httpPort = tlsConfig.isComplete() ? 8443 : 8081;
+    if (parser.isSet(httpPortOpt)) {
+        bool okHttpPort = false;
+        const uint parsedHttpPort = parser.value(httpPortOpt).toUInt(&okHttpPort);
+        if (!okHttpPort || parsedHttpPort == 0 || parsedHttpPort > 65535) {
+            qCritical() << "Invalid --http-port value:" << parser.value(httpPortOpt) << "(expected 1-65535)";
+            return 1;
+        }
+        httpPort = static_cast<quint16>(parsedHttpPort);
     }
 
     const quint16 wsPort = static_cast<quint16>(parsedPort);
@@ -221,11 +267,24 @@ int main(int argc, char *argv[])
         qWarning() << "Warning: GeoIP ASN database unavailable. Org tags will be empty.";
     }
 
-    // 2. Start Telemetry Server (WebSocket bind failure is fatal; Unix socket warns on unprivileged runs)
+    // 2. Start Telemetry Server (WebSocket bind/TLS failure is fatal; Unix socket warns on unprivileged runs)
     TelemetryServer server(wsPort, socketPath, &app);
+    if (tlsConfig.isComplete()) {
+        server.setTlsConfig(tlsConfig);
+    }
     if (!server.start()) {
         qCritical() << "Fatal: Could not start TelemetryServer on port" << wsPort;
         return 1;
+    }
+
+    // 2b. Optional HTTP/HTTPS static SPA server when --web-root is specified
+    StaticAssetServer staticServer(&app);
+    if (!webRoot.isEmpty()) {
+        staticServer.configure(httpPort, webRoot, tlsConfig);
+        if (!staticServer.start()) {
+            qCritical() << "Fatal: Could not start StaticAssetServer on port" << httpPort;
+            return 1;
+        }
     }
 
     // 3. Initialize Host Origin Resolver (60s refresh; declared after geoResolver so it destructs first)
@@ -346,7 +405,7 @@ int main(int argc, char *argv[])
 
     // 5. Bi-directional control commands from WebSocket or Unix Domain Socket clients
     QObject::connect(&server, &TelemetryServer::clientMessageReceived,
-                     [&app, &server, &monitor, &ebpfMonitor, &hostResolver, &activePackets, &replayActiveSocketsToClient]
+                     [&app, &server, &staticServer, &monitor, &ebpfMonitor, &hostResolver, &activePackets, &replayActiveSocketsToClient]
                      (quint64 clientId, const QString &peerAddr, const QString &rawMessage) {
         QJsonParseError parseError{};
         const QJsonDocument doc = QJsonDocument::fromJson(rawMessage.toUtf8(), &parseError);
@@ -468,6 +527,9 @@ int main(int argc, char *argv[])
             QJsonObject result;
             result[QStringLiteral("version")] = app.applicationVersion();
             result[QStringLiteral("port")] = server.port();
+            result[QStringLiteral("tlsEnabled")] = server.isTlsEnabled();
+            result[QStringLiteral("httpPort")] = staticServer.isListening() ? staticServer.port() : 0;
+            result[QStringLiteral("webRoot")] = staticServer.webRoot();
             result[QStringLiteral("localSocketPath")] = server.localSocketPath();
             result[QStringLiteral("localListening")] = server.isLocalListening();
             result[QStringLiteral("scanIntervalMs")] = monitor.scanIntervalMs();
@@ -728,7 +790,7 @@ int main(int argc, char *argv[])
     if (signalsInstalled) {
         signalNotifier = std::make_unique<QSocketNotifier>(g_signalFds[1], QSocketNotifier::Read, &app);
         QObject::connect(signalNotifier.get(), &QSocketNotifier::activated, &app,
-                         [&app, &signalNotifier, &watchdogTimer, &heartbeatTimer, &ebpfMonitor, &monitor, &hostResolver, &server]() {
+                         [&app, &signalNotifier, &watchdogTimer, &heartbeatTimer, &ebpfMonitor, &monitor, &hostResolver, &staticServer, &server]() {
             signalNotifier->setEnabled(false);
 
             unsigned char sigByte = 0;
@@ -744,6 +806,7 @@ int main(int argc, char *argv[])
             ebpfMonitor.stop();
             monitor.stop();
             hostResolver.stop();
+            staticServer.stop();
             server.stop();
             app.quit();
         });
@@ -757,10 +820,14 @@ int main(int argc, char *argv[])
         qInfo() << "EbpfMonitor disabled via --no-ebpf; using Netlink polling only.";
     }
 
-    const QString ebpfTag = ebpfMonitor.isRunning() ? QStringLiteral(" [eBPF]") : QStringLiteral(" [Netlink]");
-    const QString readyDetail = (server.isLocalListening()
-        ? QStringLiteral("Listening on ws://0.0.0.0:%1 and unix://%2").arg(wsPort).arg(socketPath)
-        : QStringLiteral("Listening on ws://0.0.0.0:%1").arg(wsPort)) + ebpfTag;
+    QString readyDetail = QStringLiteral("Listening on %1://0.0.0.0:%2").arg(server.wsScheme()).arg(wsPort);
+    if (server.isLocalListening()) {
+        readyDetail += QStringLiteral(" and unix://%1").arg(socketPath);
+    }
+    if (staticServer.isListening()) {
+        readyDetail += QStringLiteral(" + %1://0.0.0.0:%2").arg(staticServer.scheme()).arg(httpPort);
+    }
+    readyDetail += ebpfMonitor.isRunning() ? QStringLiteral(" [eBPF]") : QStringLiteral(" [Netlink]");
     SystemdNotifier::notifyReady(readyDetail);
 
     return app.exec();

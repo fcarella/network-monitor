@@ -166,6 +166,7 @@ Solo-filter or mute/hide processes (`👁`) while keeping global traffic-share d
 | **`TRUNKED` \| `EXPLODED`** | Segmented switch to aggregate parallel sockets per city (~110 m) or fan them out as tilted 3D arcs |
 | **Process Pills + `👁`** | Click a process name to solo-filter; click the eye icon to mute/hide noisy background processes |
 | **`HOST:` Pin Override** | Click `HOST:` in the top bar (or pass `?hostLat=...&hostLng=...&hostCity=...`) to pin your physical city while keeping your active VPN exit visible |
+| **`DAEMON` Control Popover** | View live daemon version, capture mode (`eBPF + NETLINK` vs `NETLINK ONLY`), connected `WS`/`CLI` clients, IPC status, live scan interval presets (`250–2000ms`), `PROBE ORIGIN`, and per-tab server-side filters (`process` / `minBytesPerSec`) |
 | **`SUMMARY` & `AI ANALYST`** | Open the Top 5 Processes / Top 5 ASNs panel, 10m rolling beaconing/burst detection, clickable heuristic anomaly flags (`BEACON`, `BURST`, `UPLOAD >2× DOWN`, `UNATTRIBUTED PID`, notable ports like `:6881 [P2P]` / `:8080 [ALT-HTTP]`), expandable `⤢ EXPAND` reader (`380px ↔ 540px`), local Ollama streaming triage (`ANALYZE SNAPSHOT` / `EXPLAIN`), and `COPY` / `COPY PROMPT` buttons |
 | **`PAUSE` / `RESUME`** | Freeze-frame the bottom stream table with a `+N buffered` counter without pausing the live 3D globe |
 | **Click Arc / City / Stream Row** | Open the right-side **Inspector Drawer** (`PID`, `rawProcess`, full `cmdline`, ASN/org, live rate, duration) and zoom the camera (`FOCUS` / `HOST`) |
@@ -192,7 +193,8 @@ netmon-daemon-fc (C++20 / Qt6 single-threaded event loop)
    ├── ConnectionMonitor   (IPv4/IPv6 Netlink + /proc fallback + ::opendir/::readlinkat)
    ├── EbpfMonitor         (CO-RE tracepoint/sock/inet_sock_set_state + bpf_ring_buffer)
    ├── SystemdNotifier     (POSIX $NOTIFY_SOCKET: READY=1, WATCHDOG=1, STOPPING=1)
-   └── TelemetryServer     (ws://0.0.0.0:8080 + unix:///run/netmon/netmon.sock + replay)
+   ├── StaticAssetServer   (optional http/https SPA server for --web-root)
+   └── TelemetryServer     (ws(s)://0.0.0.0:8080 + unix:///run/netmon/netmon.sock + replay)
    │
    ├──► Unix Domain Socket NDJSON ──► netmon-cli (top | tail | snapshot | status | daemon-status)
    │
@@ -207,9 +209,9 @@ netmon-daemon-fc (C++20 / Qt6 single-threaded event loop)
 network-monitor/
 ├── daemon/netmon-daemon/       # C++20 / Qt6 daemon, CLI, eBPF & CTest suites
 │   ├── bpf/                    # CO-RE eBPF program (netmon_sock.bpf.c) & shared ABI header
-│   ├── src/                    # Daemon implementation & headers
+│   ├── src/                    # Daemon implementation & headers (incl. StaticAssetServer)
 │   │   └── cli/                # netmon-cli & CliTelemetryModel
-│   ├── tests/                  # QtTest suites (ConnectionMonitorTest, GeoAndServerTest, CliModelTest, EbpfMonitorTest)
+│   ├── tests/                  # QtTest suites (ConnectionMonitorTest, GeoAndServerTest, CliModelTest, EbpfMonitorTest, TlsAndStaticServerTest)
 │   ├── systemd/                # Hardened netmon-daemon-fc.service unit
 │   └── scripts/                # Numbered reproducible build/update scripts
 ├── web/                        # Vite + React + TypeScript + globe.gl SPA
@@ -242,6 +244,10 @@ netmon-daemon-fc [options]
       --city-db <path>    Path to GeoLite2-City.mmdb (default: /usr/share/GeoIP/GeoLite2-City.mmdb)
       --asn-db <path>     Path to GeoLite2-ASN.mmdb  (default: /usr/share/GeoIP/GeoLite2-ASN.mmdb)
       --no-ebpf           Disable CO-RE eBPF tracepoint monitor and use Netlink polling only
+      --tls-cert <path>   Path to PEM TLS certificate / fullchain (enables wss:// & https://)
+      --tls-key <path>    Path to PEM TLS private key (RSA or EC; required with --tls-cert)
+      --web-root <path>   Directory of built static frontend assets (e.g. web/dist) to serve
+      --http-port <port>  Listen port for --web-root (default: 8443 with TLS, 8081 without)
   -h, --help              Show CLI help
   -v, --version           Show version
 ```
@@ -265,20 +271,23 @@ sudo systemctl restart netmon-daemon-fc.service
 - `CAP_SYS_PTRACE` & `CAP_DAC_READ_SEARCH` — cross-UID `/proc/<pid>/fd`, `cmdline`, and `environ` attribution so desktop apps (`chrome`, `firefox`, Flatpak `stremio`, `code`) resolve without running the daemon as `root`.
 - `CAP_BPF` & `CAP_PERFMON` (plus `SystemCallFilter=@system-service bpf perf_event_open`) — CO-RE eBPF `tracepoint/sock/inet_sock_set_state` ring-buffer capture for sub-second outbound TCP connections.
 
-### Remote LAN Viewing (`firewalld`)
+### Remote LAN Viewing (`firewalld` + TLS `wss://`)
 
-Local browser access (`ws://localhost:8080`) requires no firewall changes. To view telemetry from another machine on your LAN, open port `8080/tcp` and build/serve the frontend with your host IP:
+Local browser access (`ws://localhost:8080`) requires no firewall changes. To serve the built SPA (`web/dist`) directly over encrypted HTTPS + `wss://` to other LAN machines, open ports `8080/tcp` and `8443/tcp`:
 
 ```bash
 sudo firewall-cmd --add-port=8080/tcp --permanent
+sudo firewall-cmd --add-port=8443/tcp --permanent
 sudo firewall-cmd --reload
 ```
+
+Generate a local certificate (prefer `mkcert` for browser trust across devices, or `openssl` for quick self-signed testing) and pass `--tls-cert`, `--tls-key`, and `--web-root`. Under `systemd` (`DynamicUser=yes`), use a drop-in with `LoadCredential=` so the private key stays `0600 root:root` (`sudo systemctl edit netmon-daemon-fc.service`): add `LoadCredential=tls.crt:/etc/netmon/tls/server.crt`, `LoadCredential=tls.key:/etc/netmon/tls/server.key`, and pass `--tls-cert %d/tls.crt --tls-key %d/tls.key --web-root /opt/netmon/web` in `NETMON_OPTS`. The frontend auto-derives `wss://<host>:8080` from `window.location` (override via `?ws=` or `?wsPort=`). *(With a self-signed cert, visit `https://<host>:8080` once in the browser to accept the WebSocket cert, or install your `mkcert` root CA.)*
 
 ---
 
 ## Telemetry Protocol (WebSocket & Unix Socket NDJSON)
 
-`netmon-daemon-fc` listens on `ws://0.0.0.0:8080` and `unix:///run/netmon/netmon.sock`, emitting UTC ISO-8601 JSON frames (line-delimited with `\n` on the Unix socket). Canonical socket keys use `<localIp>:<localPort>-><remoteIp>:<remotePort>` with IPv6 bracketed (`[ip]:port`).
+`netmon-daemon-fc` listens on `ws://0.0.0.0:8080` (or `wss://` with TLS) and `unix:///run/netmon/netmon.sock`, emitting UTC ISO-8601 JSON frames (line-delimited with `\n` on the Unix socket). Canonical socket keys use `<localIp>:<localPort>-><remoteIp>:<remotePort>` with IPv6 bracketed (`[ip]:port`).
 
 | Message `type` | Delivery | Purpose |
 |---|---|---|
@@ -298,7 +307,7 @@ sudo firewall-cmd --reload
 | `clear_filter` | `{ replay? }` | Clear the requesting client's server-side filter |
 | `set_interval` | `{ scanIntervalMs }` (`100–60000`) | Dynamically update the daemon's socket scan interval |
 | `probe_origin` | *(none)* | Trigger an immediate `HostOriginResolver` egress IP/GeoIP refresh |
-| `get_status` | *(none)* | Return version, ports, socket path, scan interval, active sockets, `ebpfActive`, client counts, and caller filter |
+| `get_status` | *(none)* | Return version, ports, socket path, scan interval, active sockets, `ebpfActive`, `tlsEnabled`, `httpPort`, `webRoot`, client counts, and caller filter |
 
 ---
 
@@ -318,6 +327,7 @@ Suites:
 - `GeoAndServerTest`: MaxMind missing-DB degradation, system `.mmdb` lookup, `TelemetryServer` unicast/broadcast WebSocket + Unix Domain Socket session lifecycle, per-client `ClientFilter` storage/matching/cleanup, `clientMessageReceived`, and `ConnectionMonitor::setScanIntervalMs` clamping.
 - `CliModelTest`: `netmon-cli` port classification, tail line formatting, NDJSON ingestion, weighted Top Talkers ranking, and `TelemetryAiSnapshot` generation.
 - `EbpfMonitorTest`: raw BPF ring-buffer event parsing, IPv4/IPv6 normalization, public-route filtering, and canonical key formatting.
+- `TlsAndStaticServerTest`: `wss://` TLS mode, fail-closed invalid TLS config, HTTP/HTTPS static asset serving, SPA fallback, MIME/cache/security headers, traversal blocks, and `405` rejection.
 
 ### Frontend (`Vitest` + `oxlint` + TypeScript)
 
